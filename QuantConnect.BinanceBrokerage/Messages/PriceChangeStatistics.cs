@@ -28,5 +28,9 @@ namespace QuantConnect.Brokerages.Binance.Messages
         /// Trade count
         /// </summary>
         public int Count { get; set; }
+        /// <summary>
+        /// Total traded quote asset volume over the rolling window
+        /// </summary>
+        public string QuoteVolume { get; set; }
     }
 }
