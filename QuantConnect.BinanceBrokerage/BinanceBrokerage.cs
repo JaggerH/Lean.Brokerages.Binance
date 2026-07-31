@@ -605,7 +605,7 @@ namespace QuantConnect.Brokerages.Binance
                 throw new InvalidOperationException("Binance.US doesn't support SPOT Testnet trading.");
             }
 
-            ValidateSubscription();
+            // ValidateSubscription();
 
             _webApiRateLimiter = GetRateLimiter(job?.DeploymentTarget ?? DeploymentTarget.LocalPlatform);
             base.Initialize(orderWsUrl, new WebSocketClientWrapper(), null, apiKey, apiSecret);
