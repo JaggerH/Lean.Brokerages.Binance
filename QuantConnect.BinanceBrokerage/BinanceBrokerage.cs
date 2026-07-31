@@ -1,4 +1,4 @@
-/*
+﻿/*
  * QUANTCONNECT.COM - Democratizing Finance, Empowering Individuals.
  * Lean Algorithmic Trading Engine v2.0. Copyright 2014 QuantConnect Corporation.
  *
@@ -608,7 +608,7 @@ namespace QuantConnect.Brokerages.Binance
             ValidateSubscription();
 
             _webApiRateLimiter = GetRateLimiter(job?.DeploymentTarget ?? DeploymentTarget.LocalPlatform);
-            base.Initialize(orderWsUrl, new WebSocketClientWrapper(), httpClient: null, apiKey, apiSecret);
+            base.Initialize(orderWsUrl, new WebSocketClientWrapper(), null, apiKey, apiSecret);
             _job = job;
             _algorithm = algorithm;
             _aggregator = aggregator;
