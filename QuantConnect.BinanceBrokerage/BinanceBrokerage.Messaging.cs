@@ -262,7 +262,8 @@ namespace QuantConnect.Brokerages.Binance
         {
             try
             {
-                var order = GetLeanOrder(data.AlgoOrderId) ?? GetLeanOrder(data.OrderId);
+                var leanSymbol = TryGetLeanSymbol(data.Symbol);
+                var order = GetLeanOrder(data.AlgoOrderId, leanSymbol) ?? GetLeanOrder(data.OrderId, leanSymbol);
                 if (order == null)
                 {
                     // not our order, nothing else to do here
@@ -309,7 +310,8 @@ namespace QuantConnect.Brokerages.Binance
         internal void OnNewBrokerageOrder(Execution execution)
         {
             // If Lean already tracks this order (placed via PlaceOrder), skip it
-            var existingOrder = GetLeanOrder(execution.AlgoOrderId) ?? GetLeanOrder(execution.OrderId);
+            var leanSymbol = TryGetLeanSymbol(execution.Symbol);
+            var existingOrder = GetLeanOrder(execution.AlgoOrderId, leanSymbol) ?? GetLeanOrder(execution.OrderId, leanSymbol);
             if (existingOrder != null)
             {
                 return;
@@ -334,14 +336,72 @@ namespace QuantConnect.Brokerages.Binance
             }
         }
 
-        internal virtual Orders.Order GetLeanOrder(string brokerageOrderId)
+        /// <summary>
+        /// Finds the Lean order a brokerage order id belongs to, disambiguated by symbol.
+        /// </summary>
+        /// <param name="brokerageOrderId">The raw id Binance issued.</param>
+        /// <param name="leanSymbol">
+        /// The symbol the incoming message is about, or null if it could not be mapped. Broker ids
+        /// are only unique WITHIN a brokerage, and when Lean runs several venues behind one
+        /// composite brokerage the same id string can exist on two of them. Symbol determines
+        /// Market determines venue, so filtering on it makes the match unambiguous without any
+        /// engine-side change - the same technique
+        /// <c>Engine/TransactionHandlers/ReconcilableBrokerageTransactionHandler.cs:361</c> uses.
+        /// </param>
+        /// <remarks>
+        /// Deliberately <c>FirstOrDefault</c>, not <c>SingleOrDefault</c>. SingleOrDefault THROWS
+        /// when two orders share an id, and this runs on the websocket thread inside
+        /// <see cref="OnFillOrder"/>, whose catch rethrows - so a collision would not merely
+        /// mis-match a fill, it would lose it entirely. Returning one candidate and logging is
+        /// strictly better than dropping the message.
+        /// </remarks>
+        internal virtual Orders.Order GetLeanOrder(string brokerageOrderId, Symbol leanSymbol)
         {
             // Binance may send "0" as the order id for algo orders
             if (string.IsNullOrEmpty(brokerageOrderId) || brokerageOrderId.Equals("0", StringComparison.InvariantCultureIgnoreCase))
             {
                 return null;
             }
-            return _algorithm.Transactions.GetOrdersByBrokerageId(brokerageOrderId)?.SingleOrDefault();
+            var candidates = _algorithm.Transactions.GetOrdersByBrokerageId(brokerageOrderId);
+            if (candidates == null)
+            {
+                return null;
+            }
+            if (leanSymbol == null)
+            {
+                // No symbol to filter on (an unmappable brokerage symbol). Still better than
+                // throwing: take the first and say so if the choice was ambiguous.
+                var byIdOnly = candidates.ToList();
+                if (byIdOnly.Count > 1)
+                {
+                    Log.Error($"BinanceBrokerage.GetLeanOrder(): {byIdOnly.Count} orders share broker id " +
+                        $"'{brokerageOrderId}' and no symbol was available to disambiguate; using the first.");
+                }
+                return byIdOnly.FirstOrDefault();
+            }
+            return candidates.FirstOrDefault(order => order.Symbol == leanSymbol);
+        }
+
+        /// <summary>
+        /// Maps a Binance symbol to its Lean <see cref="Symbol"/>, returning null instead of
+        /// throwing when it cannot be mapped - the callers run on the websocket thread and must
+        /// not lose a fill over an unrecognized ticker.
+        /// </summary>
+        private Symbol TryGetLeanSymbol(string brokerageSymbol)
+        {
+            if (string.IsNullOrEmpty(brokerageSymbol))
+            {
+                return null;
+            }
+            try
+            {
+                return _symbolMapper.GetLeanSymbol(brokerageSymbol, GetSupportedSecurityType(), MarketName);
+            }
+            catch (Exception e)
+            {
+                Log.Error($"BinanceBrokerage.TryGetLeanSymbol(): could not map '{brokerageSymbol}': {e.Message}");
+                return null;
+            }
         }
     }
 }
