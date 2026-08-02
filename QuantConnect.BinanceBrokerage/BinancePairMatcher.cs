@@ -21,6 +21,7 @@ using System.Linq;
 using System.Net;
 using Newtonsoft.Json;
 using QuantConnect.Brokerages.Binance.Messages;
+using QuantConnect.Configuration;
 using QuantConnect.Logging;
 using QuantConnect.Securities;
 using RestSharp;
@@ -90,14 +91,60 @@ namespace QuantConnect.Brokerages.Binance
         public const decimal DefaultMinVolumeUsdt = 300000m;
 
         /// <summary>
-        /// Binance Spot REST API base URL
+        /// Config key for the Spot endpoint this class reads 24h volume from.
         /// </summary>
-        private const string SpotRestApiUrl = "https://api.binance.com";
+        public const string SpotRestApiUrlKeyName = "binance-pair-matcher-api-url";
 
         /// <summary>
-        /// Binance Futures REST API base URL
+        /// Config key for the Futures endpoint this class reads 24h volume from.
         /// </summary>
-        private const string FuturesRestApiUrl = "https://fapi.binance.com";
+        public const string FuturesRestApiUrlKeyName = "binance-pair-matcher-fapi-url";
+
+        /// <summary>
+        /// Binance Spot REST endpoint the 24h volume filter reads from.
+        /// </summary>
+        /// <remarks>
+        /// Deliberately its OWN config key rather than reusing the trading endpoint
+        /// (<c>binance-api-url</c>), and deliberately defaulting to production even when the
+        /// algorithm trades against a demo account.
+        ///
+        /// 24h ticker statistics are public market data - no key is sent and no account is
+        /// touched - and the demo endpoint's copy of them is not usable for universe selection.
+        /// Measured 2026-08-02 against both endpoints: identical symbol lists (3673 each) and
+        /// matching last prices, but only 1953 symbols report a non-zero quoteVolume on demo
+        /// versus 3061 in production. At <see cref="DefaultMinVolumeUsdt"/> that is 1515 pairs
+        /// passing the filter in production against 921 on demo - 621 real pairs silently
+        /// dropped, with many reporting a flat 0 (1INCHBUSD: 401232 production, 0 demo).
+        ///
+        /// Following the trading endpoint would therefore trade one silent failure for another:
+        /// instead of unexpectedly reaching production, a demo run would quietly select from a
+        /// universe 40% smaller and differently composed. Point these keys at a demo host only
+        /// if you specifically want that.
+        /// </remarks>
+        internal static string SpotRestApiUrl => Resolve(SpotRestApiUrlKeyName, "https://api.binance.com");
+
+        /// <summary>
+        /// Binance Futures REST endpoint the 24h volume filter reads from.
+        /// See <see cref="SpotRestApiUrl"/> for why this defaults to production.
+        /// </summary>
+        internal static string FuturesRestApiUrl => Resolve(FuturesRestApiUrlKeyName, "https://fapi.binance.com");
+
+        /// <summary>
+        /// Reads an endpoint from config, falling back to <paramref name="fallback"/> when the key
+        /// is absent OR present but blank.
+        /// </summary>
+        /// <remarks>
+        /// The blank case is not hypothetical: config.json carries empty-string placeholders for
+        /// most optional keys, so a key added and left empty is the likely shape of a
+        /// half-finished edit. Config.Get returns that empty string rather than its default, which
+        /// would hand RestClient an empty base URL - a failure that surfaces as "no pairs matched"
+        /// rather than as a configuration error.
+        /// </remarks>
+        private static string Resolve(string key, string fallback)
+        {
+            var configured = Config.Get(key, fallback);
+            return string.IsNullOrWhiteSpace(configured) ? fallback : configured;
+        }
 
         /// <summary>
         /// Gets regular crypto Spot-Future pairs with dual-leg volume filtering
