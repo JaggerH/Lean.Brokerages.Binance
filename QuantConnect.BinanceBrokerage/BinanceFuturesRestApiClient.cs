@@ -72,6 +72,36 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         protected override string UserDataStreamEndpoint => $"{WsPrefix}/listenKey";
 
+        /// <summary>
+        /// Futures names the account trade list <c>userTrades</c>, not <c>myTrades</c>.
+        /// </summary>
+        protected override string AccountTradesEndpoint => "userTrades";
+
+        /// <summary>
+        /// Futures answers <c>userTrades</c> without a symbol: one call covers the whole account.
+        /// </summary>
+        /// <remarks>
+        /// Measured against demo with real credentials, on both <c>/fapi/v1</c> and <c>/dapi/v1</c>
+        /// (<c>demo-fapi.binance.com</c> / <c>demo-dapi.binance.com</c> take the same demo
+        /// credentials as spot). See <see cref="BinanceBaseRestApiClient.AccountTradesRequireSymbol"/>
+        /// for the two controls that rule out "the parameter was silently ignored".
+        ///
+        /// Inherited by <see cref="BinanceCoinFuturesRestApiClient"/>, which subclasses this.
+        /// </remarks>
+        protected internal override bool AccountTradesRequireSymbol => false;
+
+        /// <summary>
+        /// Futures allows a 7-day account-trades window, not spot's 24 hours.
+        /// </summary>
+        /// <remarks>
+        /// Measured: a 30-day symbol-less request is refused with
+        /// <c>-4165 Maximum time interval is 7 days</c>. Exceeding the cap is an error, so this must
+        /// not be raised further; it is widened from the inherited 24 hours only because 7 days is
+        /// what this endpoint actually accepts, and asking in 24-hour slices would issue seven times
+        /// the requests for the same answer.
+        /// </remarks>
+        protected override TimeSpan MaxAccountTradesWindow => TimeSpan.FromDays(7);
+
         protected override string GetBaseDataEndpoint() => ApiPrefix;
 
         /// <summary>

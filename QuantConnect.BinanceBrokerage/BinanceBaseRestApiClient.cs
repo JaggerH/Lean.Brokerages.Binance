@@ -84,6 +84,63 @@ namespace QuantConnect.Brokerages.Binance
         protected virtual string TickerPriceChangeStatisticsEndpoint => $"{ApiPrefix}/ticker/24hr";
 
         /// <summary>
+        /// Account trade list endpoint, relative to <see cref="ApiPrefix"/>. Spot and margin call it
+        /// <c>myTrades</c>; futures calls it <c>userTrades</c>.
+        /// </summary>
+        protected virtual string AccountTradesEndpoint => "myTrades";
+
+        /// <summary>
+        /// Longest <c>startTime</c>..<c>endTime</c> span this endpoint accepts on a single
+        /// account-trades request. 24 hours is the SPOT cap; futures overrides it with 7 days.
+        /// </summary>
+        /// <remarks>
+        /// EXCEEDING IT IS AN ERROR, so this must never be looser than the endpoint actually
+        /// being called - futures answers a 30-day window with <c>-4165 Maximum time interval is
+        /// 7 days</c>. Asking for LESS than allowed is always legal, which is why cross margin
+        /// (whose cap is looser than spot's) is left on this 24-hour default rather than given its
+        /// own value: the only cost is more requests, and the value that matters is the one that
+        /// cannot be too large.
+        /// </remarks>
+        protected virtual TimeSpan MaxAccountTradesWindow => TimeSpan.FromHours(24);
+
+        /// <summary>
+        /// Whether this endpoint requires a <c>symbol</c> - i.e. whether the account can be asked
+        /// "everything that filled between these two instants" in one call.
+        /// </summary>
+        /// <remarks>
+        /// TRUE FOR SPOT AND MARGIN, FALSE FOR FUTURES, and the difference is measured, not assumed.
+        /// Spot <c>/api/v3/myTrades</c> without a symbol answers
+        /// <c>-1102 Mandatory parameter 'symbol' was not sent</c>. Futures
+        /// <c>/fapi/v1/userTrades</c> and <c>/dapi/v1/userTrades</c> accept the call and return the
+        /// whole account.
+        ///
+        /// An empty array on its own would NOT have settled that - "accepted and empty" and
+        /// "silently ignored the missing parameter" look identical, which is the very conflation
+        /// this reconciliation path exists to prevent. Two controls on fapi settled it: an invalid
+        /// symbol is rejected (<c>-1121</c>), so the endpoint does validate its parameters; and a
+        /// symbol-less request with a 30-day window is rejected for the WINDOW
+        /// (<c>-4165 Maximum time interval is 7 days</c>), which proves the symbol-less query was
+        /// parsed and executed rather than ignored.
+        ///
+        /// This matters beyond saving requests: when it is false there is no symbol list, so there
+        /// is no fill this brokerage cannot see. See <c>BinanceBrokerage.GetExecutionHistory</c>.
+        /// </remarks>
+        protected internal virtual bool AccountTradesRequireSymbol => true;
+
+        /// <summary>
+        /// Maximum number of records Binance returns per account-trades page (spot / futures cap;
+        /// cross margin caps at 500, which the paging loop discovers on its own).
+        /// </summary>
+        private const int AccountTradesPageSize = 1000;
+
+        /// <summary>
+        /// Hard stop on the paging loop. Only reachable if more than
+        /// <see cref="AccountTradesPageSize"/> fills share a single millisecond, which would
+        /// otherwise loop forever; see <see cref="GetAccountTrades"/>.
+        /// </summary>
+        private const int AccountTradesMaxPages = 200;
+
+        /// <summary>
         /// Event that fires each time an order is filled
         /// </summary>
         public event EventHandler<BinanceOrderSubmitEventArgs> OrderSubmit;
@@ -465,6 +522,127 @@ namespace QuantConnect.Brokerages.Binance
                     break;
                 }
             }
+        }
+
+        /// <summary>
+        /// Every fill on ONE brokerage symbol between two instants.
+        /// </summary>
+        /// <remarks>
+        /// ONE SYMBOL, OR THE WHOLE ACCOUNT - see <see cref="AccountTradesRequireSymbol"/>. Spot and
+        /// margin require a symbol, so the caller must supply the list it cares about and accept
+        /// that a fill outside that list is invisible; futures does not, so
+        /// <paramref name="brokerageSymbol"/> may be null there and one call covers everything.
+        ///
+        /// PAGING IS BY TIME, NOT BY <c>fromId</c>. Futures rejects <c>fromId</c> together with
+        /// <c>startTime</c>/<c>endTime</c>, so a single paging strategy that works everywhere has to
+        /// walk the window forward: take a page, advance the window start to the last fill's
+        /// timestamp, dedupe by trade id. The dedupe is what makes re-including the boundary
+        /// millisecond safe, and re-including it is what stops fills that share that millisecond
+        /// from being skipped.
+        ///
+        /// THROWS on a failed request. A caller that turns "the exchange refused to answer" into an
+        /// empty list has manufactured the exact false negative this method exists to prevent.
+        /// </remarks>
+        /// <param name="brokerageSymbol">Binance symbol, e.g. <c>BTCUSDT</c>. Null asks for the whole
+        /// account, which is only legal where <see cref="AccountTradesRequireSymbol"/> is false.</param>
+        /// <param name="startTimeUtc">Window start (inclusive)</param>
+        /// <param name="endTimeUtc">Window end (inclusive)</param>
+        /// <returns>Fills ordered by time; empty when there were none in the window</returns>
+        public virtual List<Messages.AccountTrade> GetAccountTrades(string brokerageSymbol, DateTime startTimeUtc, DateTime endTimeUtc)
+        {
+            if (string.IsNullOrEmpty(brokerageSymbol) && AccountTradesRequireSymbol)
+            {
+                throw new ArgumentException(
+                    $"A brokerage symbol is required: {ApiPrefix}/{AccountTradesEndpoint} rejects a symbol-less " +
+                    "request with -1102, so there is no all-symbols form here.", nameof(brokerageSymbol));
+            }
+
+            var trades = new List<Messages.AccountTrade>();
+            // Keyed by the SYMBOL-QUALIFIED id, not the bare trade id: Binance trade ids are unique
+            // per symbol only, and a symbol-less futures page spans many symbols, so a bare-id set
+            // would silently discard a real fill that happens to share an id with another symbol's.
+            var seen = new HashSet<string>();
+            var target = string.IsNullOrEmpty(brokerageSymbol) ? "the whole account" : brokerageSymbol;
+
+            var chunkStart = startTimeUtc;
+            while (chunkStart <= endTimeUtc)
+            {
+                var chunkEnd = chunkStart + MaxAccountTradesWindow;
+                if (chunkEnd > endTimeUtc)
+                {
+                    chunkEnd = endTimeUtc;
+                }
+
+                var pageStartMs = (long)Time.DateTimeToUnixTimeStampMilliseconds(chunkStart);
+                var chunkEndMs = (long)Time.DateTimeToUnixTimeStampMilliseconds(chunkEnd);
+                var pages = 0;
+
+                while (pageStartMs <= chunkEndMs)
+                {
+                    var page = GetAccountTradesPage(brokerageSymbol, pageStartMs, chunkEndMs);
+                    if (page.Length == 0)
+                    {
+                        break;
+                    }
+
+                    var added = 0;
+                    foreach (var trade in page)
+                    {
+                        if (seen.Add(trade.ExecutionId))
+                        {
+                            trades.Add(trade);
+                            added++;
+                        }
+                    }
+
+                    if (page.Length < AccountTradesPageSize || added == 0)
+                    {
+                        break;
+                    }
+
+                    if (++pages >= AccountTradesMaxPages)
+                    {
+                        throw new Exception($"BinanceBrokerage.GetAccountTrades: {target} did not finish paging after " +
+                            $"{AccountTradesMaxPages} pages ({trades.Count} fills so far). Refusing to report a partial history as complete.");
+                    }
+
+                    // Re-includes the boundary millisecond on purpose; the id dedupe above absorbs
+                    // the overlap. Advancing past it would drop any fill sharing that millisecond.
+                    pageStartMs = page.Max(t => t.Time);
+                }
+
+                if (chunkEnd >= endTimeUtc)
+                {
+                    break;
+                }
+                chunkStart = chunkEnd;
+            }
+
+            return trades.OrderBy(t => t.Time).ThenBy(t => t.Id).ToList();
+        }
+
+        private Messages.AccountTrade[] GetAccountTradesPage(string brokerageSymbol, long startMs, long endMs)
+        {
+            // Signed GET: Binance requires every parameter in the query string AND the signature
+            // computed over that exact string, so the query is assembled here rather than handed to
+            // ExecuteRestRequestWithSignature - that helper signs only "timestamp=..." and would
+            // leave these parameters out of the signed payload.
+            // symbol is OMITTED entirely when there is none - sending "symbol=" empty would be a
+            // malformed value rather than an absent parameter, and futures validates values.
+            var symbolParameter = string.IsNullOrEmpty(brokerageSymbol) ? string.Empty : $"symbol={brokerageSymbol}&";
+            var query = $"{symbolParameter}startTime={startMs}&endTime={endMs}" +
+                $"&limit={AccountTradesPageSize}&timestamp={GetNonce()}";
+            var request = new RestRequest($"{ApiPrefix}/{AccountTradesEndpoint}?{query}&signature={AuthenticationToken(query)}", Method.GET);
+            request.AddHeader(KeyHeader, ApiKey);
+
+            var response = ExecuteRestRequest(request);
+            if (response.StatusCode != HttpStatusCode.OK)
+            {
+                throw new Exception($"BinanceBrokerage.GetAccountTrades: request failed: [{(int)response.StatusCode}] " +
+                    $"{response.StatusDescription}, Content: {response.Content}, ErrorMessage: {response.ErrorMessage}");
+            }
+
+            return JsonConvert.DeserializeObject<Messages.AccountTrade[]>(response.Content) ?? Array.Empty<Messages.AccountTrade>();
         }
 
         /// <summary>
