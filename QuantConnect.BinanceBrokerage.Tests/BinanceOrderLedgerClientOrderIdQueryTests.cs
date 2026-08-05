@@ -112,6 +112,37 @@ namespace QuantConnect.Brokerages.Binance.Tests
             Assert.IsNull(result.ExchangeOrderId);
         }
 
+        [Test]
+        public void InterpretOrderQueryResponse_OrderArchivedCode_ReturnsNotFound()
+        {
+            // code -2026, docs/api/spot/errors.md:347-348: "Order was canceled or expired with no
+            // executed qty over 90 days ago and has been archived." Folded into NotFound alongside
+            // -2013: "no executed qty" makes this MORE certain than -2013's plain absence, and not
+            // folding it in would leave every intent whose order aged past archival permanently
+            // stuck retrying with no path to convergence.
+            var content = @"{""code"":-2026,""msg"":""Order was canceled or expired with no executed qty over 90 days ago and has been archived.""}";
+
+            var result = BinanceBaseRestApiClient.InterpretOrderQueryResponse((int)HttpStatusCode.BadRequest, content);
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.NotFound, result.Outcome);
+            Assert.IsNull(result.ExchangeOrderId);
+        }
+
+        [Test]
+        public void InterpretOrderQueryResponse_UnrecognizedStatus_ReturnsFoundNonTerminal()
+        {
+            // A status this method has never seen before must default to non-terminal (the safe
+            // direction), not throw and not silently vanish - a warning is logged (not asserted
+            // here, there's no logging capture in this test project; see OKX's equivalent test for
+            // the same limitation) but the outcome itself must still be usable.
+            var content = OrderJson("112299", "712345678901234599", "SOME_NEW_STATUS", "0");
+
+            var result = BinanceBaseRestApiClient.InterpretOrderQueryResponse((int)HttpStatusCode.OK, content);
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.Found, result.Outcome);
+            Assert.IsFalse(result.IsTerminal, "an unrecognized status must default to non-terminal, not terminal");
+        }
+
         [TestCase(HttpStatusCode.InternalServerError)]
         [TestCase(HttpStatusCode.BadGateway)]
         [TestCase(HttpStatusCode.ServiceUnavailable)]
@@ -236,6 +267,22 @@ namespace QuantConnect.Brokerages.Binance.Tests
             var apiClient = new BinanceGlobalSpotRestApiClient(null, null, "key", "secret", "https://api.binance.com", NoOpRateGate);
 
             var result = apiClient.QueryOrderByClientOrderId("", "712345678901234567");
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.QueryFailed, result.Outcome);
+            Assert.IsNotNull(result.FailureReason);
+        }
+
+        [TestCase(null)]
+        [TestCase("")]
+        public void QueryOrderByClientOrderId_NullOrEmptyClientOrderId_ReturnsQueryFailedWithoutCallingOut(string clientOrderId)
+        {
+            // The null/empty guard on BinanceBrokerage.QueryByClientOrderId does not protect a
+            // caller that reaches this public virtual method directly - without a guard here too,
+            // Uri.EscapeDataString(null) inside BuildOrderQueryString throws.
+            var apiClient = new BinanceGlobalSpotRestApiClient(null, null, "key", "secret", "https://api.binance.com", NoOpRateGate);
+
+            ClientOrderIdQueryResult result = null;
+            Assert.DoesNotThrow(() => result = apiClient.QueryOrderByClientOrderId("BTCUSDT", clientOrderId));
 
             Assert.AreEqual(ClientOrderIdQueryOutcome.QueryFailed, result.Outcome);
             Assert.IsNotNull(result.FailureReason);

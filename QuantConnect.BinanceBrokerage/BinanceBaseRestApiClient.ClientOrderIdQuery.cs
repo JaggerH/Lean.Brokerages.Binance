@@ -17,6 +17,7 @@ using System;
 using System.Linq;
 using System.Net;
 using Newtonsoft.Json;
+using QuantConnect.Logging;
 using QuantConnect.Orders.Ledger;
 using RestSharp;
 
@@ -29,6 +30,11 @@ namespace QuantConnect.Brokerages.Binance
     /// an ack (send timed out, or the process died mid-request). GET /order (spot: /api/v3/order,
     /// futures: /fapi/v1/order — same "order" path segment under <see cref="ApiPrefix"/>) is the
     /// only Binance endpoint that answers "do you have an order with this clientOrderId".
+    ///
+    /// Do NOT switch this to GET /fapi/v1/openOrder (futures) — it only reports orders that are
+    /// still resting on the book, and returns "Order does not exist" for anything already
+    /// filled or canceled. Using it here would misreport a filled order as NotFound and write a
+    /// terminal state for an intent that actually executed.
     /// </summary>
     public abstract partial class BinanceBaseRestApiClient
     {
@@ -41,6 +47,21 @@ namespace QuantConnect.Brokerages.Binance
         /// namespace, only the message text can differ.
         /// </summary>
         internal const int NoSuchOrderCode = -2013;
+
+        /// <summary>
+        /// Binance error code for "order was archived" — folded into <c>NotFound</c> alongside
+        /// <see cref="NoSuchOrderCode"/>, not treated as a separate/ambiguous outcome. Source:
+        /// docs/api/spot/errors.md:347-348 ("### -2026 ORDER_ARCHIVED" / "Order was canceled or
+        /// expired with no executed qty over 90 days ago and has been archived."). The predicate
+        /// this method's NotFound is built on is "this clientOrderId never moved money" — -2026's
+        /// own wording ("no executed qty") makes that MORE certain than -2013 does, not less:
+        /// -2013 just means "no such order id at all" (could in principle be a bad clientOrderId),
+        /// while -2026 confirms the venue once had the order, confirms it never filled, and only
+        /// discarded it because it aged out. Not folding this in would leave every intent whose
+        /// order aged past archival permanently stuck on QueryFailed/retry with no path to
+        /// convergence.
+        /// </summary>
+        internal const int OrderArchivedCode = -2026;
 
         /// <summary>
         /// Order "status" values that mean the order is done moving. Source: docs/api/spot/enums.md
@@ -66,6 +87,34 @@ namespace QuantConnect.Brokerages.Binance
         };
 
         /// <summary>
+        /// Every "status" value <c>GET {ApiPrefix}/order</c> is documented to return, terminal or
+        /// not (see <see cref="TerminalOrderStatuses"/> for the terminal subset and its source).
+        /// Used only to flag values this method has never seen before — see the fallback branch in
+        /// <see cref="InterpretOrderQueryResponse"/>.
+        /// </summary>
+        private static readonly string[] KnownOrderStatuses =
+        {
+            "NEW", "PENDING_NEW", "PARTIALLY_FILLED", "PENDING_CANCEL",
+            "FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"
+        };
+
+        /// <summary>
+        /// The futures queryOrder retention window, both numbers from the same source: this
+        /// contract only guarantees a "not found" answer is stable once BOTH the "no executed
+        /// qty" leg AND the age leg clear. Source: docs/api/futures/usdm-rest-api.yaml:10713-10716
+        /// (queryOrder description): "These orders will not be found: order status is CANCELED or
+        /// EXPIRED AND order has NO filled trade AND created time + 3 days &lt; current time" OR
+        /// "order create time + 90 days &lt; current time". A caller reasoning about "is it safe to
+        /// treat an aged, unfilled cancel/expire as gone" must use 3 days, not 90 — 90 is the
+        /// unconditional cutoff that applies regardless of fill state, not the no-fill-specific
+        /// one.
+        /// </summary>
+        internal const int RetentionNoFillAfterDays = 3;
+
+        /// <summary>See <see cref="RetentionNoFillAfterDays"/> — the unconditional cutoff.</summary>
+        internal const int RetentionUnconditionalAfterDays = 90;
+
+        /// <summary>
         /// Asks Binance whether it has an order under <paramref name="clientOrderId"/>, for the
         /// given brokerage-formatted symbol. Never throws — see
         /// <see cref="Interfaces.IClientOrderIdQuery.QueryByClientOrderId"/> for the contract this
@@ -85,6 +134,16 @@ namespace QuantConnect.Brokerages.Binance
             {
                 return ClientOrderIdQueryResult.QueryFailed(
                     "brokerageSymbol is required for the order query endpoint on both spot and futures");
+            }
+
+            // This method is public virtual and callable directly, not only through
+            // BinanceBrokerage.QueryByClientOrderId (which already guards this at the brokerage
+            // layer). Without this guard, a null/empty clientOrderId reaches
+            // Uri.EscapeDataString below and throws, breaking the "Never throws" contract for any
+            // direct caller.
+            if (string.IsNullOrEmpty(clientOrderId))
+            {
+                return ClientOrderIdQueryResult.QueryFailed("clientOrderId must not be null or empty");
             }
 
             // Signed GET, assembled the same way as GetAccountTradesPage: Binance requires every
@@ -168,12 +227,23 @@ namespace QuantConnect.Brokerages.Binance
                     return ClientOrderIdQueryResult.QueryFailed("Binance order query returned success with no usable order id");
                 }
 
-                var isTerminal = TerminalOrderStatuses.Contains(order.Status?.ToUpperInvariant());
+                var status = order.Status?.ToUpperInvariant();
+                if (!KnownOrderStatuses.Contains(status))
+                {
+                    // Not fatal — IsTerminal below just defaults to false for anything
+                    // unrecognized, which is the safe direction (never mistakes an unknown status
+                    // for done-moving). But an unlogged unknown status means a genuinely new
+                    // Binance order status shows up as "this intent never converges", with nothing
+                    // pointing at why. Surface it, same as OKX's InterpretOrderQueryResponse.
+                    Log.Error($"BinanceBaseRestApiClient.InterpretOrderQueryResponse(): unrecognized Binance order status '{order.Status}' for order {order.Id} — treating as non-terminal");
+                }
+
+                var isTerminal = TerminalOrderStatuses.Contains(status);
                 return ClientOrderIdQueryResult.Found(order.Id, isTerminal, order.ExecutedAmount);
             }
 
             var (code, message) = TryParseBinanceError(content);
-            if (code == NoSuchOrderCode)
+            if (code == NoSuchOrderCode || code == OrderArchivedCode)
             {
                 return ClientOrderIdQueryResult.NotFound();
             }
