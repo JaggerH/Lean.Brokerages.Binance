@@ -19,6 +19,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using Moq;
+using Newtonsoft.Json;
 using NUnit.Framework;
 using QuantConnect.Interfaces;
 using QuantConnect.Orders;
@@ -574,6 +575,156 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
             Assert.DoesNotThrow(() => brokerage.GetLeanOrder(
                 OrderKeyGenerator.Build(1, 1), OrderKeyGenerator.Build(1, 1), SpotSymbol));
+        }
+
+        // ------------------------------------------------------------------
+        // OnNewBrokerageOrder / OnFillOrder — Task 8A: backfill RecordAck/RecordClosed
+        // from inbound reports. Before this, neither inbound handler ever called RecordAck
+        // or RecordClosed: a PlaceOrder REST ack lost to a timeout left the ledger entry
+        // stuck on Intent forever even though the exchange's own NEW event confirmed the
+        // order landed fine (OnNewBrokerageOrder's "already tracked" branch just returned),
+        // and ordinary fills/cancels never closed the entry at all.
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Builds an <see cref="Execution"/> the same way the real WS payload would deserialize
+        /// into one — OrderStatus/ExecutionType have private setters guarded by [JsonProperty],
+        /// so going through Newtonsoft (rather than an object initializer) is required.
+        /// </summary>
+        private static QuantConnect.Brokerages.Binance.Messages.Execution BuildExecution(string orderId, string clientOrderId, string orderStatus, string executionType = "TRADE")
+        {
+            var json = "{\"s\":\"BTCUSDT\",\"i\":\"" + orderId + "\",\"c\":\"" + clientOrderId + "\"," +
+                       "\"S\":\"BUY\",\"X\":\"" + orderStatus + "\",\"x\":\"" + executionType + "\"," +
+                       "\"T\":1597019583085,\"L\":50000,\"l\":1,\"n\":0.5,\"N\":\"USDT\",\"q\":1,\"p\":50000}";
+            return JsonConvert.DeserializeObject<QuantConnect.Brokerages.Binance.Messages.Execution>(json);
+        }
+
+        [Test]
+        public void OnNewBrokerageOrder_ExistingOrderEntryStillIntent_BackfillsRecordAckWithReportsExchangeOrderId()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger();
+            ledger.Seed(new LedgerEntry
+            {
+                ClientOrderId = "k1",
+                LeanOrderId = 5,
+                Venue = Market.Binance,
+                State = LedgerEntryState.Intent
+            });
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            var order = WithId(new MarketOrder(SpotSymbol, 1m, DateTime.UtcNow), 5);
+            brokerage.CachedOrderIDs.TryAdd(5, order);
+
+            // NEW: PlaceOrder's REST ack was lost to a timeout, but the exchange's own NEW
+            // event proves it landed and carries the exchange order id.
+            brokerage.OnNewBrokerageOrder(BuildExecution("ex-9", "k1", "NEW"));
+
+            Assert.AreEqual(new[] { ("k1", "ex-9") }, ledger.RecordAckCalls.ToArray());
+        }
+
+        [Test]
+        public void OnNewBrokerageOrder_ExistingOrderEntryAlreadyAcked_DoesNotCallRecordAckAgain()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger();
+            ledger.Seed(new LedgerEntry
+            {
+                ClientOrderId = "k2",
+                LeanOrderId = 6,
+                Venue = Market.Binance,
+                State = LedgerEntryState.Acked,
+                ExchangeOrderId = "ex-2"
+            });
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            var order = WithId(new MarketOrder(SpotSymbol, 1m, DateTime.UtcNow), 6);
+            brokerage.CachedOrderIDs.TryAdd(6, order);
+
+            brokerage.OnNewBrokerageOrder(BuildExecution("ex-2", "k2", "NEW"));
+
+            Assert.IsEmpty(ledger.RecordAckCalls, "an already-Acked entry must not be re-acked");
+        }
+
+        [Test]
+        public void OnFillOrder_FillReachesTerminalState_RecordsClosed()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger();
+            ledger.Seed(new LedgerEntry
+            {
+                ClientOrderId = "k3",
+                LeanOrderId = 7,
+                Venue = Market.Binance,
+                State = LedgerEntryState.Acked,
+                ExchangeOrderId = "ex-3"
+            });
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            var order = WithId(new MarketOrder(SpotSymbol, 1m, DateTime.UtcNow), 7);
+            brokerage.CachedOrderIDs.TryAdd(7, order);
+
+            brokerage.OnFillOrder(BuildExecution("ex-3", "k3", "FILLED"));
+
+            Assert.AreEqual(new[] { "k3" }, ledger.RecordClosedCalls);
+        }
+
+        [Test]
+        public void OnFillOrder_CancelReachesTerminalState_RecordsClosed()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger();
+            ledger.Seed(new LedgerEntry
+            {
+                ClientOrderId = "k4",
+                LeanOrderId = 8,
+                Venue = Market.Binance,
+                State = LedgerEntryState.Acked,
+                ExchangeOrderId = "ex-4"
+            });
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            // Order starts non-canceled locally so OnFillOrder's duplicate-cancel guard
+            // (order.Status == status == Canceled) does not short-circuit before the close write.
+            var order = WithId(new MarketOrder(SpotSymbol, 1m, DateTime.UtcNow), 8);
+            brokerage.CachedOrderIDs.TryAdd(8, order);
+
+            brokerage.OnFillOrder(BuildExecution("ex-4", "k4", "CANCELED"));
+
+            Assert.AreEqual(new[] { "k4" }, ledger.RecordClosedCalls);
+        }
+
+        [Test]
+        public void OnNewBrokerageOrder_RecordAckReturnsFalse_RaisesAlgorithmError()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger { RecordAckReturns = false };
+            ledger.Seed(new LedgerEntry
+            {
+                ClientOrderId = "k5",
+                LeanOrderId = 9,
+                Venue = Market.Binance,
+                State = LedgerEntryState.Intent
+            });
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            var order = WithId(new MarketOrder(SpotSymbol, 1m, DateTime.UtcNow), 9);
+            brokerage.CachedOrderIDs.TryAdd(9, order);
+
+            brokerage.OnNewBrokerageOrder(BuildExecution("ex-5", "k5", "NEW"));
+
+            algorithm.Verify(a => a.Error(It.IsAny<string>()), Times.Once,
+                "a rejected backfill ack must surface via IAlgorithm.Error, not IResultHandler.BrokerageMessage (a NOP in both result handlers)");
         }
     }
 }

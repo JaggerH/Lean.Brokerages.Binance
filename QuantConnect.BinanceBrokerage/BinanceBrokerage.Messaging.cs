@@ -15,9 +15,11 @@
 
 using QuantConnect.Brokerages.Binance.Messages;
 using QuantConnect.Data.Market;
+using QuantConnect.Interfaces;
 using QuantConnect.Logging;
 using QuantConnect.Orders;
 using QuantConnect.Orders.Fees;
+using QuantConnect.Orders.Ledger;
 using QuantConnect.Securities;
 using System;
 using Newtonsoft.Json.Linq;
@@ -266,12 +268,26 @@ namespace QuantConnect.Brokerages.Binance
                 // AlgoOrderId has no matching client key here (Futures algo orders use a separate
                 // clientAlgoId, out of scope — see BinanceBrokerage.BuildClientOrderId), so it is
                 // never ledger-resolvable; data.ClientOrderId pairs only with data.OrderId.
-                var order = GetLeanOrder(data.AlgoOrderId, null, leanSymbol) ?? GetLeanOrder(data.OrderId, data.ClientOrderId, leanSymbol);
+                var order = GetLeanOrder(data.AlgoOrderId, null, leanSymbol, out var entry);
+                if (order == null)
+                {
+                    order = GetLeanOrder(data.OrderId, data.ClientOrderId, leanSymbol, out entry);
+                }
                 if (order == null)
                 {
                     // not our order, nothing else to do here
                     Log.Error($"BinanceBrokerage.OnFillOrder(): order not found: {data.OrderId}[AlgoOrderId: {data.AlgoOrderId}");
                     return;
+                }
+
+                // 入站回报证明这单已经到了交易所（携带交易所订单号 data.OrderId），但账本里的
+                // 意图仍是 Intent——PlaceOrder 的 REST ack 大概率因超时/网络错丢了。回报本身
+                // 就是"其实到了"的证据，必须在这里补记，否则这条记录永远停在 Intent，每次
+                // 启动都触发洗不掉的告警。已经是 Acked 的条目不重复调用。
+                var ledger = Ledger;
+                if (entry != null && entry.State == LedgerEntryState.Intent)
+                {
+                    RecordAckFromInboundReport(ledger, entry, data.OrderId);
                 }
 
                 var status = ConvertOrderStatus(data.OrderStatus, out var message);
@@ -302,6 +318,13 @@ namespace QuantConnect.Brokerages.Binance
                 );
 
                 OnOrderEvent(orderEvent);
+
+                // 走到终态（成交完毕/撤销/拒绝）就补写终态——没有它 Compact 对正常订单永远
+                // 无货可清，账本只增不减。
+                if (entry != null && status.IsClosed())
+                {
+                    RecordClosedFromInboundReport(ledger, entry);
+                }
             }
             catch (Exception e)
             {
@@ -314,9 +337,20 @@ namespace QuantConnect.Brokerages.Binance
         {
             // If Lean already tracks this order (placed via PlaceOrder), skip it
             var leanSymbol = TryGetLeanSymbol(execution.Symbol);
-            var existingOrder = GetLeanOrder(execution.AlgoOrderId, null, leanSymbol) ?? GetLeanOrder(execution.OrderId, execution.ClientOrderId, leanSymbol);
+            var existingOrder = GetLeanOrder(execution.AlgoOrderId, null, leanSymbol, out var entry);
+            if (existingOrder == null)
+            {
+                existingOrder = GetLeanOrder(execution.OrderId, execution.ClientOrderId, leanSymbol, out entry);
+            }
             if (existingOrder != null)
             {
+                // 这正是 Task 8A 要堵的洞：账本已经认得这单（Intent 或 Acked 都可能），但它是
+                // 本进程已经在跟踪的订单，走"跳过"这条早退分支——一旦意图仍是 Intent，NEW
+                // 回报正是发单 REST ack 因超时/网络错丢失后唯一补记的机会。
+                if (entry != null && entry.State == LedgerEntryState.Intent)
+                {
+                    RecordAckFromInboundReport(Ledger, entry, execution.OrderId);
+                }
                 return;
             }
 
@@ -359,7 +393,18 @@ namespace QuantConnect.Brokerages.Binance
         /// strictly better than dropping the message.
         /// </remarks>
         internal virtual Orders.Order GetLeanOrder(string brokerageOrderId, string clientOrderId, Symbol leanSymbol)
+            => GetLeanOrder(brokerageOrderId, clientOrderId, leanSymbol, out _);
+
+        /// <summary>
+        /// Same resolution as <see cref="GetLeanOrder(string, string, Symbol)"/>, but also hands
+        /// back the ledger entry (if the ledger resolved one) so callers on the inbound path can
+        /// backfill RecordAck/RecordClosed without a second TryResolve call - <see cref="TryResolve"/>
+        /// returns a snapshot, and two calls in the same handler could observe different states.
+        /// </summary>
+        internal virtual Orders.Order GetLeanOrder(string brokerageOrderId, string clientOrderId, Symbol leanSymbol, out LedgerEntry entry)
         {
+            entry = null;
+
             // Binance may send "0" as the order id for algo orders
             if (string.IsNullOrEmpty(brokerageOrderId) || brokerageOrderId.Equals("0", StringComparison.InvariantCultureIgnoreCase))
             {
@@ -367,7 +412,7 @@ namespace QuantConnect.Brokerages.Binance
             }
 
             var ledger = Ledger;
-            if (ledger != null && ledger.TryResolve(MarketName, brokerageOrderId, clientOrderId, out var entry))
+            if (ledger != null && ledger.TryResolve(MarketName, brokerageOrderId, clientOrderId, out entry))
             {
                 if (CachedOrderIDs.TryGetValue(entry.LeanOrderId, out var fromLedger))
                 {
@@ -410,6 +455,50 @@ namespace QuantConnect.Brokerages.Binance
                 return byIdOnly.FirstOrDefault();
             }
             return candidates.FirstOrDefault(order => order.Symbol == leanSymbol);
+        }
+
+        /// <summary>
+        /// 补记 ack：入站回报证明这单已经到了交易所（携带交易所订单号 <paramref name="exchangeOrderId"/>），
+        /// 但账本里对应的意图仍是 Intent——PlaceOrder 的 REST ack 大概率因超时/网络错丢了。
+        /// 回报本身就是"其实到了"的证据，必须补记，否则这条记录永远停在 Intent，每次启动
+        /// 都触发洗不掉的告警。调用方必须先判断 <see cref="LedgerEntryState.Intent"/>，这里
+        /// 不重复判断，只负责报警。
+        /// </summary>
+        private void RecordAckFromInboundReport(IOrderLedger ledger, LedgerEntry entry, string exchangeOrderId)
+        {
+            if (ledger == null || entry == null)
+            {
+                return;
+            }
+
+            if (!ledger.RecordAck(entry.ClientOrderId, exchangeOrderId))
+            {
+                var ackMessage = $"OrderLedger.RecordAck() rejected clOrdId {entry.ClientOrderId} " +
+                    $"(order {entry.LeanOrderId}, exchange order {exchangeOrderId}) while backfilling an ack " +
+                    "from an inbound report — the ledger has no matching intent.";
+                Log.Error($"BinanceBrokerage.OnFillOrder(): {ackMessage}");
+                _algorithm?.Error(ackMessage);
+            }
+        }
+
+        /// <summary>
+        /// 订单走到终态（成交完毕/撤销/拒绝）时补写终态——没有它 Compact 对正常订单永远
+        /// 无货可清，账本只增不减。
+        /// </summary>
+        private void RecordClosedFromInboundReport(IOrderLedger ledger, LedgerEntry entry)
+        {
+            if (ledger == null || entry == null)
+            {
+                return;
+            }
+
+            if (!ledger.RecordClosed(entry.ClientOrderId))
+            {
+                var message = $"OrderLedger.RecordClosed() rejected clOrdId {entry.ClientOrderId} " +
+                    $"(order {entry.LeanOrderId}) after a terminal inbound report — the ledger has no matching intent.";
+                Log.Error($"BinanceBrokerage.OnFillOrder(): {message}");
+                _algorithm?.Error(message);
+            }
         }
 
         /// <summary>
