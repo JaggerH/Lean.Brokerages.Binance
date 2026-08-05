@@ -143,6 +143,25 @@ namespace QuantConnect.Brokerages.Binance.Tests
             Assert.IsNotNull(result.FailureReason);
         }
 
+        [TestCase("[]")]
+        [TestCase("123")]
+        [TestCase(@"""oops""")]
+        [TestCase("true")]
+        public void InterpretOrderQueryResponse_ValidJsonButNotAnObject_ReturnsQueryFailedNotThrows(string content)
+        {
+            // OpenOrder's [JsonConverter] (OpenOrderResponseConverter -> OrderResponseConverterBase)
+            // indexes token["algoId"] on the parsed JToken. When content is well-formed JSON but not
+            // an object - array, number, string, bool - that index throws ArgumentException or
+            // InvalidOperationException, NOT JsonException. A narrower catch would let an HTTP 200
+            // with one of these bodies (e.g. from a gateway/WAF) escape uncaught, contradicting the
+            // "Never throws" contract on QueryOrderByClientOrderId.
+            ClientOrderIdQueryResult result = null;
+            Assert.DoesNotThrow(() => result = BinanceBaseRestApiClient.InterpretOrderQueryResponse((int)HttpStatusCode.OK, content));
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.QueryFailed, result.Outcome);
+            Assert.IsNotNull(result.FailureReason);
+        }
+
         [Test]
         public void InterpretOrderQueryResponse_EmptyBody_ReturnsQueryFailed()
         {

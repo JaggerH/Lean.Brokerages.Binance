@@ -137,10 +137,20 @@ namespace QuantConnect.Brokerages.Binance
                 {
                     order = JsonConvert.DeserializeObject<Messages.OpenOrder>(content);
                 }
-                catch (JsonException ex)
+                catch (Exception ex)
                 {
-                    // HTTP 200 but the body did not parse as expected — we do NOT know whether the
-                    // exchange actually has the order, so this must not become NotFound.
+                    // Deliberately catches every exception, not just JsonException. OpenOrder is
+                    // deserialized through OpenOrderResponseConverter (a custom
+                    // [JsonConverter]), whose CreateOrder indexes token["algoId"] on the parsed
+                    // JToken. If content is well-formed JSON but not an object — an array ("[]"),
+                    // a number, a string, or a bool — Json.NET happily parses it into a
+                    // JValue/JArray, and indexing THAT throws ArgumentException or
+                    // InvalidOperationException, not JsonException. A gateway/WAF returning HTTP
+                    // 200 with a JSON array or bare value body would otherwise escape this method
+                    // uncaught, contradicting the "Never throws" contract on
+                    // QueryOrderByClientOrderId above. Same "we do NOT know whether the exchange
+                    // actually has the order" reasoning as the malformed-body case: QueryFailed,
+                    // never NotFound.
                     return ClientOrderIdQueryResult.QueryFailed(
                         $"Binance order query returned a malformed response body: {ex.Message}");
                 }
