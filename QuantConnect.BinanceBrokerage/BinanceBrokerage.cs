@@ -21,6 +21,7 @@ using QuantConnect.Data.Market;
 using QuantConnect.Interfaces;
 using QuantConnect.Logging;
 using QuantConnect.Orders;
+using QuantConnect.Orders.Ledger;
 using QuantConnect.Packets;
 using QuantConnect.Securities;
 using QuantConnect.Util;
@@ -435,10 +436,25 @@ namespace QuantConnect.Brokerages.Binance
         /// Records the exchange's acceptance of the order in the ledger. A false return means the
         /// ledger has no matching intent — every inbound report for this order will fail to
         /// resolve against it from here on, which is a halt condition, not a line to scroll past.
+        ///
+        /// Shared by two call shapes: <see cref="PlaceOrder"/>, which has just registered the
+        /// intent and has no <see cref="LedgerEntry"/> snapshot to check (<paramref name="entry"/>
+        /// is null, so the Intent-state guard below is skipped), and the inbound backfill path
+        /// (<c>OnFillOrder</c>/<c>OnNewBrokerageOrder</c>), which passes the entry it already
+        /// resolved via <c>TryResolve</c> so an already-Acked entry is a silent no-op instead of a
+        /// second <c>RecordAck</c> call. <paramref name="callerName"/> names the caller for the log
+        /// line — this one helper backs log messages that used to say "PlaceOrder" or "OnFillOrder"
+        /// depending on which copy was hit, and a single shared implementation can't hardcode either.
         /// </summary>
-        internal void RecordAckOrAlarm(QuantConnect.Interfaces.IOrderLedger ledger, string clientOrderId, string exchangeOrderId, int leanOrderId)
+        internal void RecordAckOrAlarm(QuantConnect.Interfaces.IOrderLedger ledger, string clientOrderId, string exchangeOrderId,
+            int leanOrderId, string callerName, LedgerEntry entry = null)
         {
             if (clientOrderId == null || ledger == null)
+            {
+                return;
+            }
+
+            if (entry != null && entry.State != LedgerEntryState.Intent)
             {
                 return;
             }
@@ -448,33 +464,49 @@ namespace QuantConnect.Brokerages.Binance
                 var ackMessage = $"OrderLedger.RecordAck() rejected clOrdId {clientOrderId} " +
                     $"(order {leanOrderId}, exchange order {exchangeOrderId}) — the ledger has no " +
                     "matching intent. Fills for this order may never resolve to it.";
-                Log.Error($"BinanceBrokerage.PlaceOrder(): {ackMessage}");
+                Log.Error($"BinanceBrokerage.{callerName}(): {ackMessage}");
+                _algorithm?.Error(ackMessage);
                 OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Error, "ORDER_LEDGER_ACK_FAILED", ackMessage));
             }
         }
 
         /// <summary>
-        /// Closes the ledger intent, but ONLY when the caller has already established this is a
-        /// confirmed rejection (see <see cref="BinanceBaseRestApiClient.IsConfirmedRejection"/> —
-        /// notably, Binance's generic -2010 code covers both "duplicate clientOrderId" and
-        /// genuine rejections such as insufficient balance, and only the message text
-        /// distinguishes them; a duplicate-id rejection means the order is already live at the
-        /// exchange and must NOT be closed). Anything not routed through here at all — timeouts,
-        /// network errors, malformed responses — must keep the Intent open as evidence for the
-        /// next startup's <c>OrderLedgerRecovery</c> to reconcile against the exchange.
+        /// Closes the ledger intent. From <see cref="PlaceOrder"/> this is called ONLY when the
+        /// caller has already established this is a confirmed rejection (see
+        /// <see cref="BinanceBaseRestApiClient.IsConfirmedRejection"/> — notably, Binance's generic
+        /// -2010 code covers both "duplicate clientOrderId" and genuine rejections such as
+        /// insufficient balance, and only the message text distinguishes them; a duplicate-id
+        /// rejection means the order is already live at the exchange and must NOT be closed).
+        /// Anything not routed through here at all — timeouts, network errors, malformed responses
+        /// — must keep the Intent open as evidence for the next startup's
+        /// <c>OrderLedgerRecovery</c> to reconcile against the exchange.
+        ///
+        /// Shared with the inbound terminal-report path (<c>OnFillOrder</c>), which passes the
+        /// entry it already resolved via <c>TryResolve</c> so a duplicate terminal report — e.g. a
+        /// WS echo of a REST-driven cancel arriving after the ledger is already Closed — is a
+        /// no-op instead of a second <c>Amend</c> line (<c>OrderLedger.Amend</c> always appends;
+        /// only this state check makes repeated calls idempotent). <paramref name="entry"/> is null
+        /// from <see cref="PlaceOrder"/>, which has no snapshot to check.
         /// </summary>
-        internal void RecordClosedOrAlarm(QuantConnect.Interfaces.IOrderLedger ledger, string clientOrderId, int leanOrderId)
+        internal void RecordClosedOrAlarm(QuantConnect.Interfaces.IOrderLedger ledger, string clientOrderId, int leanOrderId,
+            string callerName, LedgerEntry entry = null)
         {
             if (clientOrderId == null || ledger == null)
             {
                 return;
             }
 
+            if (entry != null && entry.State == LedgerEntryState.Closed)
+            {
+                return;
+            }
+
             if (!ledger.RecordClosed(clientOrderId))
             {
-                Log.Error($"BinanceBrokerage.PlaceOrder(): OrderLedger.RecordClosed() rejected " +
-                          $"clOrdId {clientOrderId} (order {leanOrderId}) after a confirmed " +
-                          "exchange rejection — the ledger has no matching intent.");
+                var message = $"OrderLedger.RecordClosed() rejected clOrdId {clientOrderId} " +
+                    $"(order {leanOrderId}) — the ledger has no matching intent.";
+                Log.Error($"BinanceBrokerage.{callerName}(): {message}");
+                _algorithm?.Error(message);
             }
         }
 
@@ -498,8 +530,8 @@ namespace QuantConnect.Brokerages.Binance
                 submitted = ApiClient.PlaceOrder(
                     order,
                     clientOrderId,
-                    exchangeOrderId => RecordAckOrAlarm(Ledger, clientOrderId, exchangeOrderId, order.Id),
-                    () => RecordClosedOrAlarm(Ledger, clientOrderId, order.Id));
+                    exchangeOrderId => RecordAckOrAlarm(Ledger, clientOrderId, exchangeOrderId, order.Id, nameof(PlaceOrder)),
+                    () => RecordClosedOrAlarm(Ledger, clientOrderId, order.Id, nameof(PlaceOrder)));
             });
 
             return submitted;

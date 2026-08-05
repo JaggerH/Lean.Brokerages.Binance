@@ -150,6 +150,13 @@ namespace QuantConnect.Brokerages.Binance
                 case "CANCELED":
                     action = ExecutionAction.Cancel;
                     break;
+                // REJECTED (and anything else unrecognized) falls into ExecutionAction.None:
+                // neither OnFillOrder nor OnNewBrokerageOrder ever sees it, so no inbound path
+                // writes RecordClosed for a rejection. That is fine only because PlaceOrder's own
+                // synchronous confirmed-rejection path (RecordClosedOrAlarm, gated by
+                // IsConfirmedRejection) already closes the ledger entry before this WS message
+                // even arrives. If a case is ever added here to route REJECTED through Fill/Cancel,
+                // this becomes a second, currently-absent writer for the same terminal state.
                 default:
                     action = ExecutionAction.None;
                     break;
@@ -283,14 +290,25 @@ namespace QuantConnect.Brokerages.Binance
                 // 入站回报证明这单已经到了交易所（携带交易所订单号 data.OrderId），但账本里的
                 // 意图仍是 Intent——PlaceOrder 的 REST ack 大概率因超时/网络错丢了。回报本身
                 // 就是"其实到了"的证据，必须在这里补记，否则这条记录永远停在 Intent，每次
-                // 启动都触发洗不掉的告警。已经是 Acked 的条目不重复调用。
+                // 启动都触发洗不掉的告警。已经是 Acked 的条目不重复调用（RecordAckOrAlarm 内部
+                // 用传入的 entry 判断）。
                 var ledger = Ledger;
-                if (entry != null && entry.State == LedgerEntryState.Intent)
-                {
-                    RecordAckFromInboundReport(ledger, entry, data.OrderId);
-                }
+                RecordAckOrAlarm(ledger, entry?.ClientOrderId, data.OrderId, order.Id, nameof(OnFillOrder), entry);
 
                 var status = ConvertOrderStatus(data.OrderStatus, out var message);
+
+                // 走到终态（成交完毕/撤销/拒绝）就补写终态——没有它 Compact 对正常订单永远
+                // 无货可清，账本只增不减。必须在下面的"重复撤单"早退之前写：REST CancelOrder
+                // 成功会立刻同步地把 order.Status 置为 Canceled 并发出 OnOrderEvent，随后到达
+                // 的这条 WS CANCELED 回报会命中那条早退——算法自己撤的单（限价单最常见的结局）
+                // 若把写账本也放在早退之后，就永远走不到，账本条目永远停在 Acked。
+                // RecordClosedOrAlarm 内部用 entry.State 去重，交易所对同一次撤单发送的重复
+                // WS 回报不会重复写。
+                if (entry != null && status.IsClosed())
+                {
+                    RecordClosedOrAlarm(ledger, entry.ClientOrderId, entry.LeanOrderId, nameof(OnFillOrder), entry);
+                }
+
                 // CancelOrder (REST) fires OnOrderEvent(Canceled) immediately on success.
                 // The subsequent WS CANCELED event is a duplicate — skip it to avoid
                 // sending the same terminal status twice. External cancels arrive here
@@ -318,13 +336,6 @@ namespace QuantConnect.Brokerages.Binance
                 );
 
                 OnOrderEvent(orderEvent);
-
-                // 走到终态（成交完毕/撤销/拒绝）就补写终态——没有它 Compact 对正常订单永远
-                // 无货可清，账本只增不减。
-                if (entry != null && status.IsClosed())
-                {
-                    RecordClosedFromInboundReport(ledger, entry);
-                }
             }
             catch (Exception e)
             {
@@ -346,11 +357,9 @@ namespace QuantConnect.Brokerages.Binance
             {
                 // 这正是 Task 8A 要堵的洞：账本已经认得这单（Intent 或 Acked 都可能），但它是
                 // 本进程已经在跟踪的订单，走"跳过"这条早退分支——一旦意图仍是 Intent，NEW
-                // 回报正是发单 REST ack 因超时/网络错丢失后唯一补记的机会。
-                if (entry != null && entry.State == LedgerEntryState.Intent)
-                {
-                    RecordAckFromInboundReport(Ledger, entry, execution.OrderId);
-                }
+                // 回报正是发单 REST ack 因超时/网络错丢失后唯一补记的机会。已经是 Acked 的
+                // 条目不重复调用（RecordAckOrAlarm 内部用传入的 entry 判断）。
+                RecordAckOrAlarm(Ledger, entry?.ClientOrderId, execution.OrderId, existingOrder.Id, nameof(OnNewBrokerageOrder), entry);
                 return;
             }
 
@@ -455,50 +464,6 @@ namespace QuantConnect.Brokerages.Binance
                 return byIdOnly.FirstOrDefault();
             }
             return candidates.FirstOrDefault(order => order.Symbol == leanSymbol);
-        }
-
-        /// <summary>
-        /// 补记 ack：入站回报证明这单已经到了交易所（携带交易所订单号 <paramref name="exchangeOrderId"/>），
-        /// 但账本里对应的意图仍是 Intent——PlaceOrder 的 REST ack 大概率因超时/网络错丢了。
-        /// 回报本身就是"其实到了"的证据，必须补记，否则这条记录永远停在 Intent，每次启动
-        /// 都触发洗不掉的告警。调用方必须先判断 <see cref="LedgerEntryState.Intent"/>，这里
-        /// 不重复判断，只负责报警。
-        /// </summary>
-        private void RecordAckFromInboundReport(IOrderLedger ledger, LedgerEntry entry, string exchangeOrderId)
-        {
-            if (ledger == null || entry == null)
-            {
-                return;
-            }
-
-            if (!ledger.RecordAck(entry.ClientOrderId, exchangeOrderId))
-            {
-                var ackMessage = $"OrderLedger.RecordAck() rejected clOrdId {entry.ClientOrderId} " +
-                    $"(order {entry.LeanOrderId}, exchange order {exchangeOrderId}) while backfilling an ack " +
-                    "from an inbound report — the ledger has no matching intent.";
-                Log.Error($"BinanceBrokerage.OnFillOrder(): {ackMessage}");
-                _algorithm?.Error(ackMessage);
-            }
-        }
-
-        /// <summary>
-        /// 订单走到终态（成交完毕/撤销/拒绝）时补写终态——没有它 Compact 对正常订单永远
-        /// 无货可清，账本只增不减。
-        /// </summary>
-        private void RecordClosedFromInboundReport(IOrderLedger ledger, LedgerEntry entry)
-        {
-            if (ledger == null || entry == null)
-            {
-                return;
-            }
-
-            if (!ledger.RecordClosed(entry.ClientOrderId))
-            {
-                var message = $"OrderLedger.RecordClosed() rejected clOrdId {entry.ClientOrderId} " +
-                    $"(order {entry.LeanOrderId}) after a terminal inbound report — the ledger has no matching intent.";
-                Log.Error($"BinanceBrokerage.OnFillOrder(): {message}");
-                _algorithm?.Error(message);
-            }
         }
 
         /// <summary>

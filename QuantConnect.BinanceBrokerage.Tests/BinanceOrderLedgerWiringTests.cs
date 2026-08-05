@@ -156,8 +156,29 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 {
                     entry = null;
                 }
+
+                // The real OrderLedger.TryResolve hands back a snapshot (Clone), not the live
+                // object - callers are entitled to assume it won't change out from under them
+                // between calls. Returning the live reference here would let a bug that depends
+                // on that invariant (mutating the object in place and expecting the caller not to
+                // notice) pass silently.
+                entry = Clone(entry);
                 return entry != null;
             }
+
+            private static LedgerEntry Clone(LedgerEntry e) => e == null ? null : new LedgerEntry
+            {
+                Seq = e.Seq,
+                Venue = e.Venue,
+                ClientOrderId = e.ClientOrderId,
+                LeanOrderId = e.LeanOrderId,
+                Symbol = e.Symbol,
+                Quantity = e.Quantity,
+                StrategyTag = e.StrategyTag,
+                ExchangeOrderId = e.ExchangeOrderId,
+                State = e.State,
+                TimeUtc = e.TimeUtc
+            };
 
             public IReadOnlyList<LedgerEntry> OpenIntents =>
                 _byKey.Values.Where(e => e.State == LedgerEntryState.Intent).ToList();
@@ -317,7 +338,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
             BrokerageMessageEvent raised = null;
             brokerage.Message += (_, e) => raised = e;
 
-            brokerage.RecordAckOrAlarm(ledger, "someClOrdId", "exch-1", 99);
+            brokerage.RecordAckOrAlarm(ledger, "someClOrdId", "exch-1", 99, nameof(BinanceBrokerage.PlaceOrder));
 
             Assert.AreEqual(1, ledger.RecordAckCalls.Count);
             Assert.IsNotNull(raised, "a rejected ack must surface as a BrokerageMessageEvent, not just a log line");
@@ -334,7 +355,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
             BrokerageMessageEvent raised = null;
             brokerage.Message += (_, e) => raised = e;
 
-            brokerage.RecordAckOrAlarm(ledger, "k1", "exch-1", 1);
+            brokerage.RecordAckOrAlarm(ledger, "k1", "exch-1", 1, nameof(BinanceBrokerage.PlaceOrder));
 
             Assert.IsNull(raised);
         }
@@ -345,9 +366,22 @@ namespace QuantConnect.Brokerages.Binance.Tests
             var brokerage = new BinanceBrokerage();
             var ledger = new FakeOrderLedger();
 
-            Assert.DoesNotThrow(() => brokerage.RecordAckOrAlarm(ledger, null, "exch-1", 1));
+            Assert.DoesNotThrow(() => brokerage.RecordAckOrAlarm(ledger, null, "exch-1", 1, nameof(BinanceBrokerage.PlaceOrder)));
             Assert.IsEmpty(ledger.RecordAckCalls,
                 "no client order id means no ledger was wired for this order - must not touch the ledger at all");
+        }
+
+        [Test]
+        public void RecordAckOrAlarm_EntryAlreadyAcked_SkipsWithoutCallingLedger()
+        {
+            var brokerage = new BinanceBrokerage();
+            var ledger = new FakeOrderLedger();
+            var entry = new LedgerEntry { ClientOrderId = "k1", LeanOrderId = 1, Venue = Market.Binance, State = LedgerEntryState.Acked };
+            ledger.Seed(entry);
+
+            brokerage.RecordAckOrAlarm(ledger, "k1", "exch-1", 1, nameof(BinanceBrokerage.OnFillOrder), entry);
+
+            Assert.IsEmpty(ledger.RecordAckCalls, "an entry already past Intent must not be re-acked, and passing it must skip the ledger call entirely");
         }
 
         // ------------------------------------------------------------------
@@ -361,7 +395,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
             var ledger = new FakeOrderLedger();
             ledger.Seed(new LedgerEntry { ClientOrderId = "k1", LeanOrderId = 1, Venue = Market.Binance, State = LedgerEntryState.Intent });
 
-            brokerage.RecordClosedOrAlarm(ledger, "k1", 1);
+            brokerage.RecordClosedOrAlarm(ledger, "k1", 1, nameof(BinanceBrokerage.PlaceOrder));
 
             Assert.AreEqual(new[] { "k1" }, ledger.RecordClosedCalls);
         }
@@ -372,8 +406,21 @@ namespace QuantConnect.Brokerages.Binance.Tests
             var brokerage = new BinanceBrokerage();
             var ledger = new FakeOrderLedger();
 
-            Assert.DoesNotThrow(() => brokerage.RecordClosedOrAlarm(ledger, null, 1));
+            Assert.DoesNotThrow(() => brokerage.RecordClosedOrAlarm(ledger, null, 1, nameof(BinanceBrokerage.PlaceOrder)));
             Assert.IsEmpty(ledger.RecordClosedCalls);
+        }
+
+        [Test]
+        public void RecordClosedOrAlarm_EntryAlreadyClosed_SkipsWithoutCallingLedger()
+        {
+            var brokerage = new BinanceBrokerage();
+            var ledger = new FakeOrderLedger();
+            var entry = new LedgerEntry { ClientOrderId = "k4", LeanOrderId = 8, Venue = Market.Binance, State = LedgerEntryState.Closed };
+            ledger.Seed(entry);
+
+            brokerage.RecordClosedOrAlarm(ledger, "k4", 8, nameof(BinanceBrokerage.OnFillOrder), entry);
+
+            Assert.IsEmpty(ledger.RecordClosedCalls, "a duplicate terminal report for an already-Closed entry must not append another ledger line");
         }
 
         // ------------------------------------------------------------------
@@ -692,14 +739,50 @@ namespace QuantConnect.Brokerages.Binance.Tests
             algorithm.Setup(a => a.OrderLedger).Returns(ledger);
             SetAlgorithm(brokerage, algorithm.Object);
 
-            // Order starts non-canceled locally so OnFillOrder's duplicate-cancel guard
-            // (order.Status == status == Canceled) does not short-circuit before the close write.
             var order = WithId(new MarketOrder(SpotSymbol, 1m, DateTime.UtcNow), 8);
             brokerage.CachedOrderIDs.TryAdd(8, order);
 
             brokerage.OnFillOrder(BuildExecution("ex-4", "k4", "CANCELED"));
 
             Assert.AreEqual(new[] { "k4" }, ledger.RecordClosedCalls);
+        }
+
+        /// <summary>
+        /// The most common shape of a self-cancel: PlaceOrder's REST CancelOrder call fires
+        /// OnOrderEvent(Canceled) synchronously, which sets order.Status = Canceled locally
+        /// BEFORE the WS CANCELED echo (this OnFillOrder call) ever arrives. The dedup guard
+        /// a few lines below (order.Status == status == Canceled) exists to skip re-sending the
+        /// OrderEvent for that echo, but the ledger write must not live behind it - otherwise
+        /// every order the algorithm itself cancels never reaches RecordClosed and Compact never
+        /// has anything to reclaim for it. This is the regression test for that ordering bug.
+        /// </summary>
+        [Test]
+        public void OnFillOrder_SelfCancelAlreadyLocallyCanceled_StillRecordsClosed()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger();
+            ledger.Seed(new LedgerEntry
+            {
+                ClientOrderId = "k4",
+                LeanOrderId = 8,
+                Venue = Market.Binance,
+                State = LedgerEntryState.Acked,
+                ExchangeOrderId = "ex-4"
+            });
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            // Order is ALREADY Canceled locally - this is what PlaceOrder's synchronous REST
+            // cancel path leaves behind before the WS echo below is processed.
+            var order = WithId(new MarketOrder(SpotSymbol, 1m, DateTime.UtcNow), 8);
+            order.Status = OrderStatus.Canceled;
+            brokerage.CachedOrderIDs.TryAdd(8, order);
+
+            brokerage.OnFillOrder(BuildExecution("ex-4", "k4", "CANCELED"));
+
+            Assert.AreEqual(new[] { "k4" }, ledger.RecordClosedCalls,
+                "a self-cancel's WS echo must still close the ledger entry even though the duplicate-OrderEvent guard returns early");
         }
 
         [Test]
