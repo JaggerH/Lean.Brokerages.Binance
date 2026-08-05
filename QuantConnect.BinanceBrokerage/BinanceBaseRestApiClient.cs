@@ -398,38 +398,30 @@ namespace QuantConnect.Brokerages.Binance
         /// the only condition under which closing the ledger intent is safe.
         /// </summary>
         /// <remarks>
-        /// This is a WHITELIST, not a blacklist: everything is treated as "not confirmed" unless it
-        /// positively matches one of the known-rejected shapes below. The failure mode of guessing
-        /// wrong in either direction is asymmetric — a false "not confirmed" costs one extra
-        /// reconciliation call at the next startup; a false "confirmed" erases crash-window
-        /// evidence for an order that may actually have reached the exchange. A blacklist defaults
-        /// to the expensive mistake for every response shape nobody has thought of yet; a whitelist
-        /// defaults to the cheap one.
+        /// 默认判为「确认拒单」（返回 true）；执行状态未知或有歧义的情况必须在下面显式列出排除。
+        /// 两个方向的误判代价不对称：
+        /// - 误判为"未确认"：下一次启动多一次对账，但 OrderLedgerRecovery 本身不会告警
+        /// - 误判为"已确认"：永久抹掉这条意图在崩溃窗口的证据（该意图可能已在交易所成交）。
+        ///   更严重的是，OrderLedgerRecovery 对每条未 ack 的意图都会告警，Compact 永不清它——这条告警会在每次启动重复，直到人工处理。
+        ///
+        /// **必须在下面 switch 中显式列出所有"执行状态未知"的错误码。** 新增一个新的语义为 execution-status-unknown 的错误码时，如果没加进 switch，它会被当成确认拒单，导致上述永久告警。
         ///
         /// docs/api/spot/rest-api.md:117 — HTTP 5XX: "It is important to NOT treat this as a
         /// failure operation; the execution status is UNKNOWN and could have been a success."
-        /// The same is true of a transport failure that never reached Binance at all (RestSharp
-        /// reports this as <c>StatusCode == 0</c> with no exception thrown — see
-        /// <see cref="ExecuteRestRequestInternal"/>).
+        /// 同样地，完全未到达交易所的传输失败（RestSharp 报告为 <c>StatusCode == 0</c>，无异常 —— 见 <see cref="ExecuteRestRequestInternal"/>）也是执行状态未知。
         ///
-        /// docs/api/spot/errors.md — a set of codes are documented as "execution status unknown",
-        /// not as rejections: -1000 UNKNOWN, -1001 DISCONNECTED, -1006 UNEXPECTED_RESP, -1007
-        /// TIMEOUT ("Send status unknown; execution status unknown"), -1008 SERVER_BUSY, -1016
-        /// SERVICE_SHUTTING_DOWN.
+        /// docs/api/spot/errors.md 标记为"执行状态未知"而非拒单的错误码：
+        /// -1000 UNKNOWN, -1001 DISCONNECTED, -1006 UNEXPECTED_RESP, -1007 TIMEOUT
+        /// ("Send status unknown; execution status unknown"), -1008 SERVER_BUSY, -1016 SERVICE_SHUTTING_DOWN.
         ///
-        /// A missing or unparseable code (content did not parse as a Binance error body — e.g. a
-        /// proxy error page, an empty body, or a body that parsed as JSON but had no "code" field —
-        /// surfaces here as 0, since <see cref="Messages.ErrorMessage.Code"/> is a non-nullable
-        /// int) means we don't know what happened and it is not evidence of anything.
+        /// 缺失或无法解析的错误码（响应体未能解析为币安错误格式 —— 如代理错误页、空响应、或 JSON 但无 "code" 字段 ——
+        /// 在此呈现为 0，因为 <see cref="Messages.ErrorMessage.Code"/> 非 nullable）表示我们不知道发生了什么，这不是任何东西的证据。
         ///
-        /// -2010 (NEW_ORDER_REJECTED) is Binance's one generic order-rejection code: it covers both
-        /// "Account has insufficient balance for requested action." (a genuine, confirmed
-        /// rejection) and "Duplicate order sent." (the opposite — this <c>clientOrderId</c> is
-        /// already live at the exchange, from this attempt or a prior one racing a crash). The code
-        /// alone cannot tell them apart; only the message text can, and that "duplicate" text is
-        /// not unique to -2010 — docs/api/spot/errors.md:367 documents the same message table for
-        /// -1010 ERROR_MSG_RECEIVED, -2010 NEW_ORDER_REJECTED, -2011 CANCEL_REJECTED, and -2038
-        /// ORDER_AMEND_REJECTED, so the "duplicate" check is not gated on any specific code.
+        /// -2010 (NEW_ORDER_REJECTED) 是币安唯一的通用订单拒单码：既可能是"账户余额不足"（真实的、已确认的拒单），
+        /// 也可能是"重复订单"（相反 —— 该 clientOrderId 已在交易所活动，来自本次尝试或因崩溃碰撞的先前尝试）。
+        /// 仅凭错误码无法区分；只能通过消息文本，而"duplicate"文本并不特有于 -2010 ——
+        /// docs/api/spot/errors.md:367 为 -1010 ERROR_MSG_RECEIVED, -2010 NEW_ORDER_REJECTED, -2011 CANCEL_REJECTED,
+        /// -2038 ORDER_AMEND_REJECTED 记录了相同的消息表，所以"duplicate"检查不限于任何特定错误码。
         /// </remarks>
         internal static bool IsConfirmedRejection(int httpStatus, int? code, string message)
         {
