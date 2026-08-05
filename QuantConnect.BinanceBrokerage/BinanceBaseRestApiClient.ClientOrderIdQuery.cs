@@ -89,13 +89,24 @@ namespace QuantConnect.Brokerages.Binance
 
             // Signed GET, assembled the same way as GetAccountTradesPage: Binance requires every
             // parameter in the query string AND the signature computed over that exact string.
-            var query = $"symbol={brokerageSymbol}&origClientOrderId={Uri.EscapeDataString(clientOrderId)}&timestamp={GetNonce()}";
+            var query = BuildOrderQueryString(brokerageSymbol, clientOrderId, GetNonce());
             var request = new RestRequest($"{ApiPrefix}/order?{query}&signature={AuthenticationToken(query)}", Method.GET);
             request.AddHeader(KeyHeader, ApiKey);
 
             var response = ExecuteRestRequest(request);
             return InterpretOrderQueryResponse((int)response.StatusCode, response.Content);
         }
+
+        /// <summary>
+        /// Builds the unsigned query string for GET <see cref="ApiPrefix"/>/order. Pulled out of
+        /// <see cref="QueryOrderByClientOrderId"/> so the exact parameter names can be asserted by a
+        /// unit test — nothing else in this repo exercises this request construction, so a typo'd
+        /// parameter name (e.g. <c>origClientOrderId</c> misspelled) would otherwise ship with every
+        /// test still green: Binance would reply -1102 "Mandatory parameter ... was not sent" to
+        /// every call and every intent would permanently land QueryFailed.
+        /// </summary>
+        internal static string BuildOrderQueryString(string brokerageSymbol, string clientOrderId, long nonce) =>
+            $"symbol={brokerageSymbol}&origClientOrderId={Uri.EscapeDataString(clientOrderId)}&timestamp={nonce}";
 
         /// <summary>
         /// The actual httpStatus/content -&gt; outcome decision. Pulled out of

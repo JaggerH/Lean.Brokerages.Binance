@@ -13,11 +13,13 @@
  * limitations under the License.
 */
 
+using System;
 using System.Net;
 using NUnit.Framework;
 using QuantConnect.Interfaces;
 using QuantConnect.Orders.Ledger;
 using QuantConnect.Securities;
+using QuantConnect.Util;
 
 namespace QuantConnect.Brokerages.Binance.Tests
 {
@@ -175,6 +177,49 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
             Assert.AreEqual(ClientOrderIdQueryOutcome.QueryFailed, result.Outcome);
             Assert.IsTrue(result.FailureReason.Contains("-1121"));
+        }
+
+        // ------------------------------------------------------------------
+        // BuildOrderQueryString - the request construction itself. Nothing above this line ever
+        // calls QueryOrderByClientOrderId, so without these, every parameter name in the request
+        // could be wrong (e.g. origClientOrderId misspelled) and all tests would still be green:
+        // Binance would reply -1102 to every call and every intent would permanently QueryFailed.
+        // ------------------------------------------------------------------
+
+        [Test]
+        public void BuildOrderQueryString_ContainsRequiredParameters()
+        {
+            var query = BinanceBaseRestApiClient.BuildOrderQueryString("BTCUSDT", "712345678901234567", 1_700_000_000_000L);
+
+            Assert.IsTrue(query.Contains("symbol=BTCUSDT"), query);
+            Assert.IsTrue(query.Contains("origClientOrderId=712345678901234567"), query);
+            Assert.IsTrue(query.Contains("timestamp=1700000000000"), query);
+        }
+
+        [Test]
+        public void BuildOrderQueryString_EscapesClientOrderId()
+        {
+            // Not a realistic Binance clientOrderId (those are constrained to a safe charset), but
+            // proves the value goes through Uri.EscapeDataString rather than being interpolated raw.
+            var query = BinanceBaseRestApiClient.BuildOrderQueryString("BTCUSDT", "a b&c", 1L);
+
+            Assert.IsTrue(query.Contains("origClientOrderId=a%20b%26c"), query);
+        }
+
+        private static readonly RateGate NoOpRateGate = new RateGate(1000, TimeSpan.FromSeconds(1));
+
+        [Test]
+        public void QueryOrderByClientOrderId_EmptyBrokerageSymbol_ReturnsQueryFailedWithoutCallingOut()
+        {
+            // Guard lives in QueryOrderByClientOrderId itself, not just the brokerage layer above
+            // it - this is public virtual and callable directly. Constructing the client does no
+            // I/O (RestClient only stores the base URL), so this stays a pure unit test.
+            var apiClient = new BinanceGlobalSpotRestApiClient(null, null, "key", "secret", "https://api.binance.com", NoOpRateGate);
+
+            var result = apiClient.QueryOrderByClientOrderId("", "712345678901234567");
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.QueryFailed, result.Outcome);
+            Assert.IsNotNull(result.FailureReason);
         }
 
         // ------------------------------------------------------------------
