@@ -1,0 +1,214 @@
+/*
+ * QUANTCONNECT.COM - Democratizing Finance, Empowering Individuals.
+ * Lean Algorithmic Trading Engine v2.0. Copyright 2014 QuantConnect Corporation.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+*/
+
+using System.Net;
+using NUnit.Framework;
+using QuantConnect.Interfaces;
+using QuantConnect.Orders.Ledger;
+using QuantConnect.Securities;
+
+namespace QuantConnect.Brokerages.Binance.Tests
+{
+    /// <summary>
+    /// Unit tests for BinanceBrokerage.QueryByClientOrderId (IClientOrderIdQuery) - Task 8C.
+    ///
+    /// InterpretOrderQueryResponse is the httpStatus/content -> outcome decision extracted so it
+    /// can be tested against constructed HTTP responses without a live REST call - there is no
+    /// HTTP-mocking layer in this repo, so plain (status, body) pairs play the role of the "fake
+    /// REST client" the task calls for. Same idiom already used for
+    /// <see cref="BinanceBaseRestApiClient.IsConfirmedRejection"/> in BinanceOrderLedgerWiringTests.cs.
+    ///
+    /// NotFound is decided purely off Binance error code -2013 (NO_SUCH_ORDER), HTTP != 200 - source:
+    /// docs/api/spot/errors.md:335-336 ("### -2013 NO_SUCH_ORDER" / "* Order does not exist.").
+    /// The same file's header (docs/api/spot/errors.md:3-4, "Codes are universal, but messages can
+    /// vary.") is why this is treated as authoritative for the futures endpoint too - there is no
+    /// separate futures error-code mirror in this repo. Every other non-success response is
+    /// QueryFailed, not NotFound.
+    /// </summary>
+    [TestFixture]
+    public class BinanceOrderLedgerClientOrderIdQueryTests
+    {
+        private const string NoSuchOrderJson = @"{""code"":-2013,""msg"":""Order does not exist.""}";
+
+        private static string OrderJson(string orderId, string clientOrderId, string status, string executedQty, string symbol = "BTCUSDT") =>
+            $@"{{""symbol"":""{symbol}"",""orderId"":""{orderId}"",""clientOrderId"":""{clientOrderId}"",""status"":""{status}"",""executedQty"":""{executedQty}"",""origQty"":""1"",""price"":""0""}}";
+
+        [Test]
+        public void InterpretOrderQueryResponse_SuccessWithNewOrder_ReturnsFoundNonTerminal()
+        {
+            var content = OrderJson("112233", "712345678901234567", "NEW", "0");
+
+            var result = BinanceBaseRestApiClient.InterpretOrderQueryResponse((int)HttpStatusCode.OK, content);
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.Found, result.Outcome);
+            Assert.AreEqual("112233", result.ExchangeOrderId);
+            Assert.IsFalse(result.IsTerminal);
+            Assert.AreEqual(0m, result.FilledQuantity);
+        }
+
+        [Test]
+        public void InterpretOrderQueryResponse_SuccessWithFilledOrder_ReturnsFoundTerminalWithFilledQuantity()
+        {
+            var content = OrderJson("112234", "712345678901234568", "FILLED", "0.00192834");
+
+            var result = BinanceBaseRestApiClient.InterpretOrderQueryResponse((int)HttpStatusCode.OK, content);
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.Found, result.Outcome);
+            Assert.AreEqual("112234", result.ExchangeOrderId);
+            Assert.IsTrue(result.IsTerminal);
+            Assert.AreEqual(0.00192834m, result.FilledQuantity);
+        }
+
+        [TestCase("CANCELED")]
+        [TestCase("REJECTED")]
+        [TestCase("EXPIRED")]
+        [TestCase("EXPIRED_IN_MATCH")]
+        public void InterpretOrderQueryResponse_SuccessWithTerminalStatus_ReturnsFoundTerminal(string status)
+        {
+            var content = OrderJson("112235", "712345678901234569", status, "0");
+
+            var result = BinanceBaseRestApiClient.InterpretOrderQueryResponse((int)HttpStatusCode.OK, content);
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.Found, result.Outcome);
+            Assert.IsTrue(result.IsTerminal, $"status {status} must be treated as terminal");
+        }
+
+        [Test]
+        public void InterpretOrderQueryResponse_SuccessWithPartiallyFilledOrder_ReturnsFoundNonTerminal()
+        {
+            // Partial fills are explicitly NOT terminal - a later task writes ledger terminal
+            // state off IsTerminal, and mistaking a still-live order for done would compress a
+            // still-open ledger entry out from under a resting order.
+            var content = OrderJson("112236", "712345678901234570", "PARTIALLY_FILLED", "0.5");
+
+            var result = BinanceBaseRestApiClient.InterpretOrderQueryResponse((int)HttpStatusCode.OK, content);
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.Found, result.Outcome);
+            Assert.IsFalse(result.IsTerminal, "a partially filled order is still live - must not be reported terminal");
+            Assert.AreEqual(0.5m, result.FilledQuantity);
+        }
+
+        [Test]
+        public void InterpretOrderQueryResponse_NoSuchOrderCode_ReturnsNotFound()
+        {
+            // code -2013, HTTP 400 - docs/api/spot/errors.md:335-336.
+            var result = BinanceBaseRestApiClient.InterpretOrderQueryResponse((int)HttpStatusCode.BadRequest, NoSuchOrderJson);
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.NotFound, result.Outcome);
+            Assert.IsNull(result.ExchangeOrderId);
+        }
+
+        [TestCase(HttpStatusCode.InternalServerError)]
+        [TestCase(HttpStatusCode.BadGateway)]
+        [TestCase(HttpStatusCode.ServiceUnavailable)]
+        public void InterpretOrderQueryResponse_Http5xx_ReturnsQueryFailed(HttpStatusCode status)
+        {
+            var result = BinanceBaseRestApiClient.InterpretOrderQueryResponse((int)status, "");
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.QueryFailed, result.Outcome);
+            Assert.IsNotNull(result.FailureReason);
+        }
+
+        [Test]
+        public void InterpretOrderQueryResponse_TransportFailure_HttpStatusZero_ReturnsQueryFailed()
+        {
+            var result = BinanceBaseRestApiClient.InterpretOrderQueryResponse(0, "");
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.QueryFailed, result.Outcome);
+            Assert.IsNotNull(result.FailureReason);
+        }
+
+        [Test]
+        public void InterpretOrderQueryResponse_MalformedBody_ReturnsQueryFailed()
+        {
+            // HTTP 200 but the body is not JSON at all - we do NOT know whether the exchange
+            // actually has the order, so this must not become NotFound.
+            var result = BinanceBaseRestApiClient.InterpretOrderQueryResponse((int)HttpStatusCode.OK, "not json");
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.QueryFailed, result.Outcome);
+            Assert.IsNotNull(result.FailureReason);
+        }
+
+        [Test]
+        public void InterpretOrderQueryResponse_EmptyBody_ReturnsQueryFailed()
+        {
+            var result = BinanceBaseRestApiClient.InterpretOrderQueryResponse((int)HttpStatusCode.OK, "");
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.QueryFailed, result.Outcome);
+        }
+
+        [Test]
+        public void InterpretOrderQueryResponse_SuccessWithEmptyOrderId_ReturnsQueryFailed()
+        {
+            // HTTP 200 and a body came back, but orderId is an empty string. Returning Found here
+            // would let a caller RecordAck an empty exchange order id into the ledger - an entry
+            // no future fill can ever resolve to, with nothing that goes red (this is the exact
+            // failure mode OKX's Task 8B guarded against).
+            var content = OrderJson("", "712345678901234571", "NEW", "0");
+
+            var result = BinanceBaseRestApiClient.InterpretOrderQueryResponse((int)HttpStatusCode.OK, content);
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.QueryFailed, result.Outcome);
+            Assert.IsNull(result.ExchangeOrderId);
+        }
+
+        [Test]
+        public void InterpretOrderQueryResponse_OtherErrorCode_ReturnsQueryFailed()
+        {
+            // Any other non-success code is ambiguous or otherwise non-committal - not the one
+            // code that means "confirmed absent". E.g. -1121 Invalid symbol.
+            var content = @"{""code"":-1121,""msg"":""Invalid symbol.""}";
+
+            var result = BinanceBaseRestApiClient.InterpretOrderQueryResponse((int)HttpStatusCode.BadRequest, content);
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.QueryFailed, result.Outcome);
+            Assert.IsTrue(result.FailureReason.Contains("-1121"));
+        }
+
+        // ------------------------------------------------------------------
+        // QueryByClientOrderId - the public IClientOrderIdQuery entry point.
+        // ------------------------------------------------------------------
+
+        [Test]
+        public void QueryByClientOrderId_UnderlyingCallThrows_ReturnsQueryFailedInsteadOfThrowing()
+        {
+            // A bare, never-Connect()-ed brokerage: _symbolMapper is null and ApiClient resolves to
+            // null (the lazy field itself is never set), so reaching either one throws a
+            // NullReferenceException. Proves the "must not throw" contract end-to-end for every
+            // layer QueryByClientOrderId wraps - symbol mapping and the REST call alike.
+            var brokerage = new BinanceBrokerage();
+            var symbol = Symbol.Create("BTCUSDT", SecurityType.Crypto, Market.Binance);
+
+            ClientOrderIdQueryResult result = null;
+            Assert.DoesNotThrow(() => result = ((IClientOrderIdQuery)brokerage).QueryByClientOrderId(symbol, "712345678901234567"));
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.QueryFailed, result.Outcome);
+            Assert.IsNotNull(result.FailureReason);
+        }
+
+        [TestCase(null)]
+        [TestCase("")]
+        public void QueryByClientOrderId_NullOrEmptyClientOrderId_ReturnsQueryFailedWithoutCallingOut(string clientOrderId)
+        {
+            var brokerage = new BinanceBrokerage();
+            var symbol = Symbol.Create("BTCUSDT", SecurityType.Crypto, Market.Binance);
+
+            var result = ((IClientOrderIdQuery)brokerage).QueryByClientOrderId(symbol, clientOrderId);
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.QueryFailed, result.Outcome);
+            Assert.IsNotNull(result.FailureReason);
+        }
+    }
+}

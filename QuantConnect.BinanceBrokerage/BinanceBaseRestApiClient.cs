@@ -38,7 +38,7 @@ namespace QuantConnect.Brokerages.Binance
     /// <summary>
     /// Binance REST API base implementation
     /// </summary>
-    public abstract class BinanceBaseRestApiClient : IDisposable
+    public abstract partial class BinanceBaseRestApiClient : IDisposable
     {
         private readonly ISecurityProvider _securityProvider;
         private readonly IRestClient _restClient;

@@ -49,7 +49,7 @@ namespace QuantConnect.Brokerages.Binance
     /// Binance brokerage implementation
     /// </summary>
     [BrokerageFactory(typeof(BinanceBrokerageFactory))]
-    public partial class BinanceBrokerage : BaseWebsocketsBrokerage, IDataQueueHandler
+    public partial class BinanceBrokerage : BaseWebsocketsBrokerage, IDataQueueHandler, IClientOrderIdQuery
     {
         /// <summary>
         /// Spot <c>newClientOrderId</c>: max 36 chars. Charset out of measured error text, not
