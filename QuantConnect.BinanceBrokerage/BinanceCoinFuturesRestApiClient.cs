@@ -109,5 +109,13 @@ namespace QuantConnect.Brokerages.Binance
         {
             return CreateCancelOrderBodyCore(order);
         }
+
+        /// <summary>
+        /// Coin-M never routes through the <c>/algo</c> endpoint (see the overrides above — every
+        /// order type here goes through the standard order endpoint), so unlike
+        /// <see cref="BinanceFuturesRestApiClient"/> it accepts <c>newClientOrderId</c> for all
+        /// order types.
+        /// </summary>
+        public override bool SupportsClientOrderId(OrderType orderType) => true;
     }
 }

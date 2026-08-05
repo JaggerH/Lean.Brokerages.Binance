@@ -243,5 +243,12 @@ namespace QuantConnect.Brokerages.Binance
         {
             return _algoOrderTypes.Contains(type);
         }
+
+        /// <summary>
+        /// Algo/conditional orders route through <c>/algo</c> (see <see cref="ResolveOrderEndpoint"/>)
+        /// which keys on <c>clientAlgoId</c>, not <c>newClientOrderId</c> — sending the standard
+        /// parameter there would be silently ignored at best. Out of scope for the ledger for now.
+        /// </summary>
+        public override bool SupportsClientOrderId(OrderType orderType) => !IsAlgoOrder(orderType);
     }
 }

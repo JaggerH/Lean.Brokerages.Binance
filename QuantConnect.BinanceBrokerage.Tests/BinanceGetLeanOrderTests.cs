@@ -82,7 +82,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
             var otherOrder = NewOrder(OtherVenueSymbol);
             using var brokerage = CreateBrokerage(otherOrder, binanceOrder);
 
-            var resolved = brokerage.GetLeanOrder(SharedBrokerId, BinanceSymbol);
+            var resolved = brokerage.GetLeanOrder(SharedBrokerId, null, BinanceSymbol);
 
             Assert.AreSame(binanceOrder, resolved,
                 "A shared broker id must resolve to the order whose symbol matches the incoming " +
@@ -97,8 +97,8 @@ namespace QuantConnect.Brokerages.Binance.Tests
             // just mis-resolve the fill - it lost it.
             using var brokerage = CreateBrokerage(NewOrder(OtherVenueSymbol), NewOrder(BinanceSymbol));
 
-            Assert.DoesNotThrow(() => brokerage.GetLeanOrder(SharedBrokerId, BinanceSymbol));
-            Assert.DoesNotThrow(() => brokerage.GetLeanOrder(SharedBrokerId, null));
+            Assert.DoesNotThrow(() => brokerage.GetLeanOrder(SharedBrokerId, null, BinanceSymbol));
+            Assert.DoesNotThrow(() => brokerage.GetLeanOrder(SharedBrokerId, null, null));
         }
 
         [Test]
@@ -109,7 +109,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
             var order = NewOrder(BinanceSymbol);
             using var brokerage = CreateBrokerage(order);
 
-            Assert.AreSame(order, brokerage.GetLeanOrder(SharedBrokerId, null));
+            Assert.AreSame(order, brokerage.GetLeanOrder(SharedBrokerId, null, null));
         }
 
         [Test]
@@ -117,7 +117,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
         {
             using var brokerage = CreateBrokerage(NewOrder(OtherVenueSymbol));
 
-            Assert.IsNull(brokerage.GetLeanOrder(SharedBrokerId, BinanceSymbol),
+            Assert.IsNull(brokerage.GetLeanOrder(SharedBrokerId, null, BinanceSymbol),
                 "An id owned by another venue's order must not be matched onto this venue.");
         }
 
@@ -128,7 +128,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
         {
             using var brokerage = CreateBrokerage(NewOrder(BinanceSymbol));
 
-            Assert.IsNull(brokerage.GetLeanOrder(brokerageOrderId, BinanceSymbol));
+            Assert.IsNull(brokerage.GetLeanOrder(brokerageOrderId, null, BinanceSymbol));
         }
     }
 }

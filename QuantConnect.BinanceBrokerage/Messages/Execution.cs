@@ -31,6 +31,14 @@ namespace QuantConnect.Brokerages.Binance.Messages
         public string OrderId { get; set; }
 
         /// <summary>
+        /// Client order id ("Client order ID" in the user data stream docs) — pairs with
+        /// <see cref="OrderId"/>, not <see cref="AlgoOrderId"/>. Used to resolve inbound fills
+        /// against the <see cref="QuantConnect.Interfaces.IOrderLedger"/> across restarts.
+        /// </summary>
+        [JsonProperty("c")]
+        public string ClientOrderId { get; set; }
+
+        /// <summary>
         /// Strategy (algorithm) order identifier.
         /// </summary>
         /// <remarks>

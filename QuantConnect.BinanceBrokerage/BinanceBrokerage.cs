@@ -50,6 +50,59 @@ namespace QuantConnect.Brokerages.Binance
     [BrokerageFactory(typeof(BinanceBrokerageFactory))]
     public partial class BinanceBrokerage : BaseWebsocketsBrokerage, IDataQueueHandler
     {
+        /// <summary>
+        /// Spot <c>newClientOrderId</c>: max 36 chars. Charset out of measured error text, not
+        /// docs — Binance's spot API reference does not spell it out; a too-wide key is rejected,
+        /// not truncated, and the rejection message is the pattern below verbatim.
+        /// </summary>
+        private static readonly QuantConnect.Orders.Ledger.OrderKeyConstraint SpotKeyConstraint =
+            new QuantConnect.Orders.Ledger.OrderKeyConstraint(36, "^[a-zA-Z0-9_-]+$");
+
+        /// <summary>
+        /// USD-M futures <c>newClientOrderId</c>: max 36 chars, wider charset than spot (adds
+        /// <c>. : /</c>). Source: docs/api/futures/usdm-rest-api.yaml, <c>newClientOrderId</c>
+        /// x-description-cn. Applied to Coin-M futures too — no separate spec was found for it and
+        /// this shape is a superset of spot's, so it is the conservative choice.
+        /// </summary>
+        private static readonly QuantConnect.Orders.Ledger.OrderKeyConstraint FuturesKeyConstraint =
+            new QuantConnect.Orders.Ledger.OrderKeyConstraint(36, "^[\\.A-Z:/a-z0-9_-]+$");
+
+        /// <summary>
+        /// No-ledger warning is logged once per run, not once per order — it is a static fact
+        /// about how this run was wired (algorithm is not an AIAlgorithm), not a per-order event.
+        /// Logging it on every order would bury real errors under repeat noise on a busy strategy.
+        /// </summary>
+        private bool _ledgerWarningLogged;
+
+        /// <summary>
+        /// Cached because the getter on <see cref="AIAlgorithm"/> is not free to hit repeatedly
+        /// (lazily opens the ledger file, an exclusive OS lock) and <see cref="BuildClientOrderId"/>
+        /// runs on every order placement.
+        /// </summary>
+        private QuantConnect.Interfaces.IOrderLedger _ledger;
+        private bool _ledgerResolved;
+
+        /// <summary>
+        /// This run's order ledger, or null when <see cref="_algorithm"/> is not an
+        /// <see cref="AIAlgorithm"/> (e.g. the Python wrapper for a plain algorithm) — the ledger
+        /// is opt-in infrastructure, not every algorithm gets one.
+        /// </summary>
+        private QuantConnect.Interfaces.IOrderLedger Ledger
+        {
+            get
+            {
+                // _algorithm != null guards the latch itself: touching this getter once before
+                // _algorithm is assigned would permanently pin _ledgerResolved to true and the
+                // ledger would silently never wire up for the rest of the run.
+                if (!_ledgerResolved && _algorithm != null)
+                {
+                    _ledger = (_algorithm as QuantConnect.Interfaces.AIAlgorithm)?.OrderLedger;
+                    _ledgerResolved = true;
+                }
+                return _ledger;
+            }
+        }
+
         private IAlgorithm _algorithm;
         private SymbolPropertiesDatabaseSymbolMapper _symbolMapper;
 
@@ -277,31 +330,35 @@ namespace QuantConnect.Brokerages.Binance
             var orderQuantity = item.Quantity;
             var orderLeanSymbol = _symbolMapper.GetLeanSymbol(item.Symbol, GetSupportedSecurityType(), MarketName);
             var orderTime = Time.UnixMillisecondTimeStampToDateTime(item.Time);
+            // Order.Tag's setter is internal, so this is the only place a cross-assembly brokerage
+            // can hand it a value — the ledger recovery flow (Engine/TransactionHandlers) reads it
+            // via o => o.Tag to auto-claim orders collected back from the exchange at startup.
+            var clientOrderId = item.ClientOrderId ?? string.Empty;
 
             switch (item.Type.LazyToUpper())
             {
                 case "MARKET":
-                    order = new MarketOrder(orderLeanSymbol, orderQuantity, orderTime);
+                    order = new MarketOrder(orderLeanSymbol, orderQuantity, orderTime, clientOrderId);
                     break;
 
                 case "LIMIT":
                 case "LIMIT_MAKER":
-                    order = new LimitOrder(orderLeanSymbol, orderQuantity, item.Price, orderTime);
+                    order = new LimitOrder(orderLeanSymbol, orderQuantity, item.Price, orderTime, clientOrderId);
                     break;
 
                 case "STOP_LOSS":
                 case "TAKE_PROFIT" when orderLeanSymbol.SecurityType == SecurityType.Crypto:
-                    order = new StopMarketOrder(orderLeanSymbol, orderQuantity, item.StopPrice, orderTime);
+                    order = new StopMarketOrder(orderLeanSymbol, orderQuantity, item.StopPrice, orderTime, clientOrderId);
                     break;
 
                 case "STOP_LOSS_LIMIT":
                 case "TAKE_PROFIT_LIMIT":
                 case "STOP" or "TAKE_PROFIT" when orderLeanSymbol.SecurityType == SecurityType.CryptoFuture:
-                    order = new StopLimitOrder(orderLeanSymbol, orderQuantity, item.StopPrice, item.Price, orderTime);
+                    order = new StopLimitOrder(orderLeanSymbol, orderQuantity, item.StopPrice, item.Price, orderTime, clientOrderId);
                     break;
 
                 case "STOP_MARKET":
-                    order = new StopMarketOrder(orderLeanSymbol, orderQuantity, item.StopPrice, orderTime);
+                    order = new StopMarketOrder(orderLeanSymbol, orderQuantity, item.StopPrice, orderTime, clientOrderId);
                     break;
 
                 default:
@@ -317,6 +374,89 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// Builds and registers the client order id sent as <c>newClientOrderId</c>. Binance
+        /// currently sends none at all, so a restart cannot attribute any inbound fill to a
+        /// strategy — the ledger is what fixes that. Returns null (omit the parameter) when no
+        /// ledger is wired, or when the REST client says this order type does not accept a client
+        /// key (Futures algo/conditional orders use a different endpoint and parameter name,
+        /// <c>clientAlgoId</c>, out of scope here) — registering an intent for a key that is never
+        /// actually sent would leave a permanently-open, unacked ledger entry.
+        /// </summary>
+        /// <remarks>Not virtual: this is the one path that hands out ledger keys, and a
+        /// subclass silently overriding it would be a silent way to bypass the ledger.</remarks>
+        internal string BuildClientOrderId(Order order)
+        {
+            if (!ApiClient.SupportsClientOrderId(order.Type))
+            {
+                return null;
+            }
+
+            var ledger = Ledger;
+            if (ledger == null)
+            {
+                if (!_ledgerWarningLogged)
+                {
+                    _ledgerWarningLogged = true;
+                    Log.Error($"BinanceBrokerage.BuildClientOrderId(): no OrderLedger wired for order {order.Id} " +
+                              "— no newClientOrderId will be sent. Fills for orders placed this run cannot be " +
+                              "attributed to a strategy group after a restart. This is a one-time warning; every " +
+                              "subsequent order this run hits the same fallback.");
+                }
+                return null;
+            }
+
+            var constraint = order.SecurityType == SecurityType.CryptoFuture ? FuturesKeyConstraint : SpotKeyConstraint;
+            return ledger.RegisterIntent(order, Market.Binance, constraint);
+        }
+
+        /// <summary>
+        /// Records the exchange's acceptance of the order in the ledger. A false return means the
+        /// ledger has no matching intent — every inbound report for this order will fail to
+        /// resolve against it from here on, which is a halt condition, not a line to scroll past.
+        /// </summary>
+        internal void RecordAckOrAlarm(QuantConnect.Interfaces.IOrderLedger ledger, string clientOrderId, string exchangeOrderId, int leanOrderId)
+        {
+            if (clientOrderId == null || ledger == null)
+            {
+                return;
+            }
+
+            if (!ledger.RecordAck(clientOrderId, exchangeOrderId))
+            {
+                var ackMessage = $"OrderLedger.RecordAck() rejected clOrdId {clientOrderId} " +
+                    $"(order {leanOrderId}, exchange order {exchangeOrderId}) — the ledger has no " +
+                    "matching intent. Fills for this order may never resolve to it.";
+                Log.Error($"BinanceBrokerage.PlaceOrder(): {ackMessage}");
+                OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Error, "ORDER_LEDGER_ACK_FAILED", ackMessage));
+            }
+        }
+
+        /// <summary>
+        /// Closes the ledger intent, but ONLY when the caller has already established this is a
+        /// confirmed rejection (see <see cref="BinanceBaseRestApiClient.IsConfirmedRejection"/> —
+        /// notably, Binance's generic -2010 code covers both "duplicate clientOrderId" and
+        /// genuine rejections such as insufficient balance, and only the message text
+        /// distinguishes them; a duplicate-id rejection means the order is already live at the
+        /// exchange and must NOT be closed). Anything not routed through here at all — timeouts,
+        /// network errors, malformed responses — must keep the Intent open as evidence for the
+        /// next startup's <c>OrderLedgerRecovery</c> to reconcile against the exchange.
+        /// </summary>
+        internal void RecordClosedOrAlarm(QuantConnect.Interfaces.IOrderLedger ledger, string clientOrderId, int leanOrderId)
+        {
+            if (clientOrderId == null || ledger == null)
+            {
+                return;
+            }
+
+            if (!ledger.RecordClosed(clientOrderId))
+            {
+                Log.Error($"BinanceBrokerage.PlaceOrder(): OrderLedger.RecordClosed() rejected " +
+                          $"clOrdId {clientOrderId} (order {leanOrderId}) after a confirmed " +
+                          "exchange rejection — the ledger has no matching intent.");
+            }
+        }
+
+        /// <summary>
         /// Places a new order and assigns a new broker ID to the order
         /// </summary>
         /// <param name="order">The order to be placed</param>
@@ -329,10 +469,15 @@ namespace QuantConnect.Brokerages.Binance
                 return false;
             }
             var submitted = false;
+            var clientOrderId = BuildClientOrderId(order);
 
             _messageHandler.WithLockedStream(() =>
             {
-                submitted = ApiClient.PlaceOrder(order);
+                submitted = ApiClient.PlaceOrder(
+                    order,
+                    clientOrderId,
+                    exchangeOrderId => RecordAckOrAlarm(Ledger, clientOrderId, exchangeOrderId, order.Id),
+                    () => RecordClosedOrAlarm(Ledger, clientOrderId, order.Id));
             });
 
             return submitted;

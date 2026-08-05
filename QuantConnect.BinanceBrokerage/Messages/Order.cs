@@ -24,6 +24,14 @@ namespace QuantConnect.Brokerages.Binance.Messages
     {
         [JsonProperty("orderId")]
         public virtual string Id { get; set; }
+
+        /// <summary>
+        /// The client order id Binance echoes back on every order response — the key handed out
+        /// by <see cref="QuantConnect.Interfaces.IOrderLedger.RegisterIntent"/> at placement time.
+        /// Absent on legacy orders placed before the ledger existed.
+        /// </summary>
+        [JsonProperty("clientOrderId")]
+        public string ClientOrderId { get; set; }
         public string Symbol { get; set; }
         public decimal Price { get; set; }
         public virtual decimal StopPrice { get; set; }

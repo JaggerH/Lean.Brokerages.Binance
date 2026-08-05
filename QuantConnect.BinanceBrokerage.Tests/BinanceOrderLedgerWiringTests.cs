@@ -1,0 +1,532 @@
+/*
+ * QUANTCONNECT.COM - Democratizing Finance, Empowering Individuals.
+ * Lean Algorithmic Trading Engine v2.0. Copyright 2014 QuantConnect Corporation.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+*/
+
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using Moq;
+using NUnit.Framework;
+using QuantConnect.Interfaces;
+using QuantConnect.Orders;
+using QuantConnect.Orders.Ledger;
+using QuantConnect.Securities;
+using QuantConnect.Tests.Common.Securities;
+using QuantConnect.Util;
+
+namespace QuantConnect.Brokerages.Binance.Tests
+{
+    /// <summary>
+    /// Unit tests for the OrderLedger wiring inside <see cref="BinanceBrokerage"/> -
+    /// BuildClientOrderId, RecordAckOrAlarm/RecordClosedOrAlarm, GetLeanOrder's ledger-first
+    /// resolution, and the write-terminal-state gate <see cref="BinanceBaseRestApiClient.IsConfirmedRejection"/>.
+    /// These exercise the production code directly, no network - unlike
+    /// OrderLedgerIntegrationTests.cs, which only covers OrderKeyConstraint/OrderKeyGenerator.
+    /// </summary>
+    [TestFixture]
+    public class BinanceOrderLedgerWiringTests
+    {
+        private static Symbol SpotSymbol => Symbol.Create("BTCUSDT", SecurityType.Crypto, Market.Binance);
+        private static Symbol FuturesSymbol => Symbol.Create("BTCUSDT", SecurityType.CryptoFuture, Market.Binance);
+
+        private static readonly RateGate NoOpRateGate = new RateGate(1000, TimeSpan.FromSeconds(1));
+
+        /// <summary>Order.Id has an internal setter (this assembly isn't Common).</summary>
+        private static T WithId<T>(T order, int id) where T : Order
+        {
+            typeof(Order).GetProperty("Id").SetValue(order, id);
+            return order;
+        }
+
+        private static void SetAlgorithm(BinanceBrokerage brokerage, IAlgorithm algorithm) =>
+            typeof(BinanceBrokerage)
+                .GetField("_algorithm", BindingFlags.Instance | BindingFlags.NonPublic)
+                .SetValue(brokerage, algorithm);
+
+        /// <summary>
+        /// Wires a real (but never-network-touching) REST client into the lazy field
+        /// <see cref="BinanceBrokerage.ApiClient"/> reads - BuildClientOrderId consults
+        /// ApiClient.SupportsClientOrderId(order.Type), which differs between spot and Futures.
+        /// Constructing these clients does no I/O (RestClient only stores the base URL).
+        /// </summary>
+        private static void SetApiClient(BinanceBrokerage brokerage, BinanceBaseRestApiClient client) =>
+            typeof(BinanceBrokerage)
+                .GetField("_apiClientLazy", BindingFlags.Instance | BindingFlags.NonPublic)
+                .SetValue(brokerage, new Lazy<BinanceBaseRestApiClient>(() => client));
+
+        private static BinanceGlobalSpotRestApiClient NewSpotApiClient() =>
+            new BinanceGlobalSpotRestApiClient(null, null, "key", "secret", "https://api.binance.com", NoOpRateGate);
+
+        private static BinanceFuturesRestApiClient NewFuturesApiClient() =>
+            new BinanceFuturesRestApiClient(null, null, "key", "secret", "https://fapi.binance.com", NoOpRateGate);
+
+        private static SecurityTransactionManager NewTransactions(IOrderProcessor processor)
+        {
+            var securities = new SecurityManager(new TimeKeeper(DateTime.UtcNow, TimeZones.NewYork));
+            var transactions = new SecurityTransactionManager(null, securities);
+            transactions.SetOrderProcessor(processor);
+            return transactions;
+        }
+
+        /// <summary>
+        /// In-memory stand-in for IOrderLedger. Every member is implemented (no default-empty
+        /// stubs) so call sites that depend on state changes (RecordAck setting ExchangeOrderId)
+        /// behave like the real ledger.
+        /// </summary>
+        private class FakeOrderLedger : IOrderLedger
+        {
+            private readonly Dictionary<string, LedgerEntry> _byKey = new();
+            private int _seq;
+
+            public List<(string ClientOrderId, string ExchangeOrderId)> RecordAckCalls { get; } = new();
+            public List<string> RecordClosedCalls { get; } = new();
+            public bool RecordAckReturns { get; set; } = true;
+
+            public string RegisterIntent(Order order, string venue, OrderKeyConstraint constraint)
+            {
+                var key = "FAKE" + (++_seq).ToString("D10");
+                _byKey[key] = new LedgerEntry
+                {
+                    Seq = _seq,
+                    Venue = venue,
+                    ClientOrderId = key,
+                    LeanOrderId = order.Id,
+                    Symbol = order.Symbol?.Value,
+                    Quantity = order.Quantity,
+                    State = LedgerEntryState.Intent,
+                    TimeUtc = DateTime.UtcNow
+                };
+                return key;
+            }
+
+            public bool RecordAck(string clientOrderId, string exchangeOrderId)
+            {
+                RecordAckCalls.Add((clientOrderId, exchangeOrderId));
+                if (!RecordAckReturns)
+                {
+                    return false;
+                }
+                if (!_byKey.TryGetValue(clientOrderId, out var entry))
+                {
+                    return false;
+                }
+                entry.ExchangeOrderId = exchangeOrderId;
+                entry.State = LedgerEntryState.Acked;
+                return true;
+            }
+
+            public bool RecordClosed(string clientOrderId)
+            {
+                RecordClosedCalls.Add(clientOrderId);
+                if (!_byKey.TryGetValue(clientOrderId, out var entry))
+                {
+                    return false;
+                }
+                entry.State = LedgerEntryState.Closed;
+                return true;
+            }
+
+            public bool TryResolve(string venue, string exchangeOrderId, string clientOrderId, out LedgerEntry entry)
+            {
+                entry = null;
+                if (!string.IsNullOrEmpty(clientOrderId) && _byKey.TryGetValue(clientOrderId, out var byKey))
+                {
+                    entry = byKey;
+                }
+                else if (!string.IsNullOrEmpty(exchangeOrderId))
+                {
+                    entry = _byKey.Values.FirstOrDefault(e => e.ExchangeOrderId == exchangeOrderId);
+                }
+
+                if (entry != null && !string.IsNullOrEmpty(venue) && entry.Venue != venue)
+                {
+                    entry = null;
+                }
+                return entry != null;
+            }
+
+            public IReadOnlyList<LedgerEntry> OpenIntents =>
+                _byKey.Values.Where(e => e.State == LedgerEntryState.Intent).ToList();
+
+            public bool Rebind(string clientOrderId, int newLeanOrderId)
+            {
+                if (!_byKey.TryGetValue(clientOrderId, out var entry))
+                {
+                    return false;
+                }
+                entry.LeanOrderId = newLeanOrderId;
+                return true;
+            }
+
+            /// <summary>Test seam: directly seed an entry, bypassing RegisterIntent's key generation.</summary>
+            public void Seed(LedgerEntry entry) => _byKey[entry.ClientOrderId] = entry;
+
+            public void Compact(DateTime beforeUtc) { }
+            public void SyncToDisk() { }
+            public void Dispose() { }
+        }
+
+        // ------------------------------------------------------------------
+        // BuildClientOrderId
+        // ------------------------------------------------------------------
+
+        [Test]
+        public void BuildClientOrderId_WithLedger_DelegatesToRegisterIntent()
+        {
+            var brokerage = new BinanceBrokerage();
+            SetApiClient(brokerage, NewSpotApiClient());
+            var ledger = new FakeOrderLedger();
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            var order = WithId(new MarketOrder(SpotSymbol, 1m, DateTime.UtcNow), 7);
+
+            var clOrdId = brokerage.BuildClientOrderId(order);
+
+            Assert.IsTrue(clOrdId.StartsWith("FAKE"), "the ledger's key should come back unchanged");
+            Assert.AreEqual(1, ledger.OpenIntents.Count);
+        }
+
+        [Test]
+        public void BuildClientOrderId_WithoutLedger_ReturnsNull()
+        {
+            var brokerage = new BinanceBrokerage();
+            SetApiClient(brokerage, NewSpotApiClient());
+            // Not an AIAlgorithm -> Ledger resolves to null.
+            var algorithm = new Mock<IAlgorithm>();
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            var order = WithId(new MarketOrder(SpotSymbol, 1m, DateTime.UtcNow), 42);
+
+            Assert.IsNull(brokerage.BuildClientOrderId(order),
+                "no ledger wired means no newClientOrderId is sent at all - Binance previously sent none, " +
+                "so this is a safe (if unimproved) fallback, not a new failure mode");
+            // Second call exercises the one-time-warning branch without throwing.
+            Assert.IsNull(brokerage.BuildClientOrderId(order));
+        }
+
+        [Test]
+        public void BuildClientOrderId_FuturesAlgoOrderType_SkipsLedgerEvenWhenWired()
+        {
+            var brokerage = new BinanceBrokerage();
+            SetApiClient(brokerage, NewFuturesApiClient());
+            var ledger = new FakeOrderLedger();
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            var order = WithId(new StopMarketOrder(FuturesSymbol, 1m, 100m, DateTime.UtcNow), 8);
+
+            var clOrdId = brokerage.BuildClientOrderId(order);
+
+            Assert.IsNull(clOrdId, "Futures StopMarket routes through the /algo endpoint, which keys on " +
+                "clientAlgoId, not newClientOrderId - registering an intent here would leave a ledger " +
+                "entry that can never be acked (the /algo response never carries this key).");
+            Assert.IsEmpty(ledger.OpenIntents, "must not consume a ledger key for a clientOrderId that is never sent");
+        }
+
+        [Test]
+        public void BuildClientOrderId_CoinFuturesAlgoOrderType_StillRegistersIntent()
+        {
+            // Unlike BinanceFuturesRestApiClient, Coin-M never routes through /algo (every order
+            // type goes through the standard endpoint - see BinanceCoinFuturesRestApiClient's
+            // CreateOrderBody/ResolveOrderEndpoint overrides), so it must accept a client id here.
+            var brokerage = new BinanceBrokerage();
+            SetApiClient(brokerage, new BinanceCoinFuturesRestApiClient(null, null, "key", "secret", "https://dapi.binance.com", NoOpRateGate));
+            var ledger = new FakeOrderLedger();
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            var order = WithId(new StopMarketOrder(FuturesSymbol, 1m, 100m, DateTime.UtcNow), 9);
+
+            var clOrdId = brokerage.BuildClientOrderId(order);
+
+            Assert.IsNotNull(clOrdId);
+            Assert.AreEqual(1, ledger.OpenIntents.Count);
+        }
+
+        [Test]
+        public void BuildClientOrderId_Spot_UsesSpotConstraint()
+        {
+            var brokerage = new BinanceBrokerage();
+            SetApiClient(brokerage, NewSpotApiClient());
+            OrderKeyConstraint captured = null;
+            var ledger = new Mock<IOrderLedger>();
+            ledger.Setup(l => l.RegisterIntent(It.IsAny<Order>(), Market.Binance, It.IsAny<OrderKeyConstraint>()))
+                .Callback<Order, string, OrderKeyConstraint>((_, __, c) => captured = c)
+                .Returns("700000000000000001");
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger.Object);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            brokerage.BuildClientOrderId(WithId(new MarketOrder(SpotSymbol, 1m, DateTime.UtcNow), 1));
+
+            Assert.IsNotNull(captured);
+            Assert.Throws<ArgumentException>(() => captured.Validate("A.B:C/d-1_2", "binance"),
+                "spot's charset does not include . : / - a futures-shaped key must be rejected here");
+        }
+
+        [Test]
+        public void BuildClientOrderId_CryptoFuture_UsesFuturesConstraint()
+        {
+            var brokerage = new BinanceBrokerage();
+            SetApiClient(brokerage, NewFuturesApiClient());
+            OrderKeyConstraint captured = null;
+            var ledger = new Mock<IOrderLedger>();
+            ledger.Setup(l => l.RegisterIntent(It.IsAny<Order>(), Market.Binance, It.IsAny<OrderKeyConstraint>()))
+                .Callback<Order, string, OrderKeyConstraint>((_, __, c) => captured = c)
+                .Returns("700000000000000001");
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger.Object);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            // MarketOrder is not an algo type on Futures, so BuildClientOrderId reaches RegisterIntent.
+            brokerage.BuildClientOrderId(WithId(new MarketOrder(FuturesSymbol, 1m, DateTime.UtcNow), 1));
+
+            Assert.IsNotNull(captured);
+            Assert.DoesNotThrow(() => captured.Validate("A.B:C/d-1_2", "binance"),
+                "futures' wider charset (adds . : /) must accept what spot's rejects");
+        }
+
+        // ------------------------------------------------------------------
+        // RecordAckOrAlarm
+        // ------------------------------------------------------------------
+
+        [Test]
+        public void RecordAckOrAlarm_LedgerRejectsAck_RaisesErrorMessageEvent()
+        {
+            var brokerage = new BinanceBrokerage();
+            var ledger = new FakeOrderLedger { RecordAckReturns = false };
+
+            BrokerageMessageEvent raised = null;
+            brokerage.Message += (_, e) => raised = e;
+
+            brokerage.RecordAckOrAlarm(ledger, "someClOrdId", "exch-1", 99);
+
+            Assert.AreEqual(1, ledger.RecordAckCalls.Count);
+            Assert.IsNotNull(raised, "a rejected ack must surface as a BrokerageMessageEvent, not just a log line");
+            Assert.AreEqual(BrokerageMessageType.Error, raised.Type);
+        }
+
+        [Test]
+        public void RecordAckOrAlarm_LedgerAcceptsAck_DoesNotRaiseEvent()
+        {
+            var brokerage = new BinanceBrokerage();
+            var ledger = new FakeOrderLedger();
+            ledger.Seed(new LedgerEntry { ClientOrderId = "k1", LeanOrderId = 1, Venue = Market.Binance, State = LedgerEntryState.Intent });
+
+            BrokerageMessageEvent raised = null;
+            brokerage.Message += (_, e) => raised = e;
+
+            brokerage.RecordAckOrAlarm(ledger, "k1", "exch-1", 1);
+
+            Assert.IsNull(raised);
+        }
+
+        [Test]
+        public void RecordAckOrAlarm_NullClientOrderId_NoOps()
+        {
+            var brokerage = new BinanceBrokerage();
+            var ledger = new FakeOrderLedger();
+
+            Assert.DoesNotThrow(() => brokerage.RecordAckOrAlarm(ledger, null, "exch-1", 1));
+            Assert.IsEmpty(ledger.RecordAckCalls,
+                "no client order id means no ledger was wired for this order - must not touch the ledger at all");
+        }
+
+        // ------------------------------------------------------------------
+        // RecordClosedOrAlarm
+        // ------------------------------------------------------------------
+
+        [Test]
+        public void RecordClosedOrAlarm_LedgerAcceptsClose_RecordsIt()
+        {
+            var brokerage = new BinanceBrokerage();
+            var ledger = new FakeOrderLedger();
+            ledger.Seed(new LedgerEntry { ClientOrderId = "k1", LeanOrderId = 1, Venue = Market.Binance, State = LedgerEntryState.Intent });
+
+            brokerage.RecordClosedOrAlarm(ledger, "k1", 1);
+
+            Assert.AreEqual(new[] { "k1" }, ledger.RecordClosedCalls);
+        }
+
+        [Test]
+        public void RecordClosedOrAlarm_NullClientOrderId_NoOps()
+        {
+            var brokerage = new BinanceBrokerage();
+            var ledger = new FakeOrderLedger();
+
+            Assert.DoesNotThrow(() => brokerage.RecordClosedOrAlarm(ledger, null, 1));
+            Assert.IsEmpty(ledger.RecordClosedCalls);
+        }
+
+        // ------------------------------------------------------------------
+        // IsConfirmedRejection - the write-terminal-state gate.
+        // BinanceBaseRestApiClient.PlaceOrder only invokes onConfirmedRejection (which the
+        // brokerage wires straight to RecordClosedOrAlarm) when this returns true, so this
+        // function alone determines all three write-terminal-state scenarios.
+        // ------------------------------------------------------------------
+
+        [Test]
+        public void IsConfirmedRejection_GenericBalanceRejection_ReturnsTrue()
+        {
+            Assert.IsTrue(BinanceBaseRestApiClient.IsConfirmedRejection(
+                -2010, "Account has insufficient balance for requested action."));
+        }
+
+        [Test]
+        public void IsConfirmedRejection_OtherErrorCode_ReturnsTrue()
+        {
+            Assert.IsTrue(BinanceBaseRestApiClient.IsConfirmedRejection(-1013, "Filter failure: LOT_SIZE"));
+        }
+
+        [Test]
+        public void IsConfirmedRejection_DuplicateClientOrderId_ReturnsFalse()
+        {
+            // -2010 is Binance's one generic order-rejection code and covers both a genuine
+            // rejection AND "this clientOrderId is already in use" - the opposite of "not
+            // accepted". Only the message text tells them apart. docs/api/spot/errors.md.
+            Assert.IsFalse(BinanceBaseRestApiClient.IsConfirmedRejection(-2010, "Duplicate order sent."));
+        }
+
+        [Test]
+        public void IsConfirmedRejection_DuplicateMessageMatchIsCaseInsensitive()
+        {
+            Assert.IsFalse(BinanceBaseRestApiClient.IsConfirmedRejection(-2010, "DUPLICATE ORDER SENT."));
+        }
+
+        [Test]
+        public void IsConfirmedRejection_UnparseableResponse_ReturnsFalse()
+        {
+            // code == null means the response body did not parse as a Binance error at all
+            // (network hiccup, proxy error page, empty content) - ambiguous, must not close
+            // the ledger; the next startup's OrderLedgerRecovery has to reconcile it instead.
+            Assert.IsFalse(BinanceBaseRestApiClient.IsConfirmedRejection(null, null));
+        }
+
+        // ------------------------------------------------------------------
+        // GetLeanOrder - ledger-first resolution
+        // ------------------------------------------------------------------
+
+        [Test]
+        public void GetLeanOrder_LedgerResolves_CachedOrderIDsHasIt_ResolvesFromCache()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger();
+            ledger.Seed(new LedgerEntry
+            {
+                ClientOrderId = "k1",
+                LeanOrderId = 5,
+                Venue = Market.Binance,
+                State = LedgerEntryState.Acked,
+                ExchangeOrderId = "ex-1"
+            });
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            var order = WithId(new MarketOrder(SpotSymbol, 1m, DateTime.UtcNow), 5);
+            brokerage.CachedOrderIDs.TryAdd(5, order);
+
+            var resolved = brokerage.GetLeanOrder("ex-1", "k1", SpotSymbol);
+
+            Assert.AreSame(order, resolved);
+        }
+
+        /// <summary>
+        /// CachedOrderIDs is only ever written by THIS process's PlaceOrder - an order collected
+        /// back from the exchange at startup, or placed by a run that has since restarted, is
+        /// never in it. The ledger recognizing this clOrdId/orderId means the fill DOES belong to
+        /// a tracked order, so this must resolve via Transactions rather than fall through to the
+        /// legacy broker-id match (or worse, be dropped as "not ours").
+        /// </summary>
+        [Test]
+        public void GetLeanOrder_LedgerResolves_CachedOrderIDsMiss_FallsBackToTransactions()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger();
+            ledger.Seed(new LedgerEntry
+            {
+                ClientOrderId = "k2",
+                LeanOrderId = 11,
+                Venue = Market.Binance,
+                State = LedgerEntryState.Acked,
+                ExchangeOrderId = "ex-2"
+            });
+
+            var processor = new FakeOrderProcessor();
+            var adoptedOrder = WithId(new MarketOrder(SpotSymbol, 1m, DateTime.UtcNow), 11);
+            processor.AddOrder(adoptedOrder);
+            var transactions = NewTransactions(processor);
+
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            algorithm.Setup(a => a.Transactions).Returns(transactions);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            // Deliberately NOT adding order 11 to brokerage.CachedOrderIDs - that's the point.
+
+            var resolved = brokerage.GetLeanOrder("ex-2", "k2", SpotSymbol);
+
+            Assert.IsNotNull(resolved, "the adopted order must resolve via Transactions.GetOrderById, not be dropped as stale");
+            Assert.AreEqual(11, resolved.Id);
+        }
+
+        [Test]
+        public void GetLeanOrder_NoLedgerEntry_FallsBackToLegacyBrokerIdMatch()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger(); // empty - nothing seeded
+            var order = WithId(new MarketOrder(SpotSymbol, 1m, DateTime.UtcNow), 3);
+
+            var orderProcessor = new Mock<IOrderProcessor>();
+            orderProcessor.Setup(x => x.GetOrdersByBrokerageId("999")).Returns(new List<Order> { order });
+            var transactions = NewTransactions(orderProcessor.Object);
+
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            algorithm.Setup(a => a.Transactions).Returns(transactions);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            var resolved = brokerage.GetLeanOrder("999", null, SpotSymbol);
+
+            Assert.AreSame(order, resolved,
+                "an order placed before the ledger existed has no ledger entry - must still resolve " +
+                "via the pre-existing broker-id match");
+        }
+
+        [Test]
+        public void GetLeanOrder_LedgerHasNoEntry_DoesNotThrow()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger(); // empty
+
+            var orderProcessor = new Mock<IOrderProcessor>();
+            orderProcessor.Setup(x => x.GetOrdersByBrokerageId(It.IsAny<string>())).Returns(new List<Order>());
+            var transactions = NewTransactions(orderProcessor.Object);
+
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            algorithm.Setup(a => a.Transactions).Returns(transactions);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            Assert.DoesNotThrow(() => brokerage.GetLeanOrder(
+                OrderKeyGenerator.Build(1, 1), OrderKeyGenerator.Build(1, 1), SpotSymbol));
+        }
+    }
+}

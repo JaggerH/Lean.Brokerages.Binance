@@ -263,7 +263,10 @@ namespace QuantConnect.Brokerages.Binance
             try
             {
                 var leanSymbol = TryGetLeanSymbol(data.Symbol);
-                var order = GetLeanOrder(data.AlgoOrderId, leanSymbol) ?? GetLeanOrder(data.OrderId, leanSymbol);
+                // AlgoOrderId has no matching client key here (Futures algo orders use a separate
+                // clientAlgoId, out of scope — see BinanceBrokerage.BuildClientOrderId), so it is
+                // never ledger-resolvable; data.ClientOrderId pairs only with data.OrderId.
+                var order = GetLeanOrder(data.AlgoOrderId, null, leanSymbol) ?? GetLeanOrder(data.OrderId, data.ClientOrderId, leanSymbol);
                 if (order == null)
                 {
                     // not our order, nothing else to do here
@@ -311,7 +314,7 @@ namespace QuantConnect.Brokerages.Binance
         {
             // If Lean already tracks this order (placed via PlaceOrder), skip it
             var leanSymbol = TryGetLeanSymbol(execution.Symbol);
-            var existingOrder = GetLeanOrder(execution.AlgoOrderId, leanSymbol) ?? GetLeanOrder(execution.OrderId, leanSymbol);
+            var existingOrder = GetLeanOrder(execution.AlgoOrderId, null, leanSymbol) ?? GetLeanOrder(execution.OrderId, execution.ClientOrderId, leanSymbol);
             if (existingOrder != null)
             {
                 return;
@@ -355,13 +358,40 @@ namespace QuantConnect.Brokerages.Binance
         /// mis-match a fill, it would lose it entirely. Returning one candidate and logging is
         /// strictly better than dropping the message.
         /// </remarks>
-        internal virtual Orders.Order GetLeanOrder(string brokerageOrderId, Symbol leanSymbol)
+        internal virtual Orders.Order GetLeanOrder(string brokerageOrderId, string clientOrderId, Symbol leanSymbol)
         {
             // Binance may send "0" as the order id for algo orders
             if (string.IsNullOrEmpty(brokerageOrderId) || brokerageOrderId.Equals("0", StringComparison.InvariantCultureIgnoreCase))
             {
                 return null;
             }
+
+            var ledger = Ledger;
+            if (ledger != null && ledger.TryResolve(Market.Binance, brokerageOrderId, clientOrderId, out var entry))
+            {
+                if (CachedOrderIDs.TryGetValue(entry.LeanOrderId, out var fromLedger))
+                {
+                    return fromLedger;
+                }
+
+                // CachedOrderIDs is only ever written by THIS process's PlaceOrder — an order
+                // collected back from the exchange at startup, or placed by a previous run, is
+                // never in it. The ledger recognizing this clOrdId/orderId means this fill DOES
+                // belong to a tracked order; falling through to the legacy broker-id match below
+                // would silently re-derive the same answer by luck at best, or mis-attribute it at
+                // worst. Transactions.GetOrderById returns a Clone(), not the live object identity
+                // CachedOrderIDs holds — fine here since every use below only reads it.
+                var fromTransactions = _algorithm?.Transactions?.GetOrderById(entry.LeanOrderId);
+                if (fromTransactions != null)
+                {
+                    return fromTransactions;
+                }
+
+                Log.Error($"BinanceBrokerage.GetLeanOrder(): ledger resolved broker id {brokerageOrderId} " +
+                    $"(clOrdId {clientOrderId}) to lean order {entry.LeanOrderId}, but no such order exists " +
+                    "locally — falling back to the legacy broker-id match.");
+            }
+
             var candidates = _algorithm.Transactions.GetOrdersByBrokerageId(brokerageOrderId);
             if (candidates == null)
             {

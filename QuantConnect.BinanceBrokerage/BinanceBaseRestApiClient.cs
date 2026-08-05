@@ -281,13 +281,47 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// Whether this order type accepts a client-supplied order id on the endpoint
+        /// <see cref="PlaceOrder"/> uses. False for order types that route through a different
+        /// endpoint with a different key parameter (Futures algo/conditional orders use
+        /// <c>clientAlgoId</c> on a separate <c>/algo</c> endpoint, not <c>newClientOrderId</c> —
+        /// see the override in <see cref="BinanceFuturesRestApiClient"/>).
+        /// </summary>
+        /// <param name="orderType">The Lean order type being placed.</param>
+        public virtual bool SupportsClientOrderId(OrderType orderType) => true;
+
+        /// <summary>
         /// Places a new order and assigns a new broker ID to the order
         /// </summary>
         /// <param name="order">The order to be placed</param>
+        /// <param name="clientOrderId">
+        /// The <c>newClientOrderId</c> to send, or null to omit the parameter entirely (no
+        /// <see cref="Interfaces.IOrderLedger"/> wired, or <see cref="SupportsClientOrderId"/>
+        /// is false for this order type).
+        /// </param>
+        /// <param name="onAcknowledged">
+        /// Invoked synchronously, before this method returns, with the exchange order id once a
+        /// 200 response has been parsed successfully. Not invoked when <paramref name="clientOrderId"/>
+        /// is null, or when the response could not be parsed (that case is ambiguous, not a
+        /// confirmed acceptance).
+        /// </param>
+        /// <param name="onConfirmedRejection">
+        /// Invoked synchronously when a REST error response definitively tells us the exchange did
+        /// NOT accept the order — see <see cref="IsConfirmedRejection"/> for exactly which
+        /// responses qualify. Never invoked for network exceptions (those propagate out of this
+        /// method entirely — nothing here runs) or for a "duplicate clientOrderId" rejection,
+        /// both of which are ambiguous-or-worse about whether the exchange accepted the order and
+        /// must leave the ledger intent open for <c>OrderLedgerRecovery</c> to reconcile.
+        /// </param>
         /// <returns>True if the request for a new order has been placed, false otherwise</returns>
-        public bool PlaceOrder(Order order)
+        public bool PlaceOrder(Order order, string clientOrderId = null, Action<string> onAcknowledged = null, Action onConfirmedRejection = null)
         {
             var body = CreateOrderBody(order);
+
+            if (!string.IsNullOrEmpty(clientOrderId) && SupportsClientOrderId(order.Type))
+            {
+                body["newClientOrderId"] = clientOrderId;
+            }
 
             var request = new RestRequest($"{ApiPrefix}/{ResolveOrderEndpoint(order.Type)}", Method.POST);
 
@@ -298,6 +332,9 @@ namespace QuantConnect.Brokerages.Binance
 
                 if (string.IsNullOrEmpty(raw?.Id))
                 {
+                    // HTTP 200 but the body did not parse as expected — we do NOT know whether the
+                    // exchange actually accepted the order, so this must not be reported as a
+                    // confirmed rejection (nor as an acknowledgement).
                     var errorMessage = $"Error parsing response from place order: {response.Content}";
                     OnOrderEvent(new OrderEvent(
                         order,
@@ -310,8 +347,15 @@ namespace QuantConnect.Brokerages.Binance
                     return true;
                 }
 
+                onAcknowledged?.Invoke(raw.Id);
                 OnOrderSubmit(raw, order);
                 return true;
+            }
+
+            var (errorCode, errorText) = TryParseBinanceError(response.Content);
+            if (IsConfirmedRejection(errorCode, errorText))
+            {
+                onConfirmedRejection?.Invoke();
             }
 
             var message = $"Order failed, Order Id: {order.Id} timestamp: {order.Time} quantity: {order.Quantity} content: {response.Content}";
@@ -322,6 +366,62 @@ namespace QuantConnect.Brokerages.Binance
                 response.Content)
             { Status = OrderStatus.Invalid });
             OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, -1, message));
+
+            return true;
+        }
+
+        /// <summary>
+        /// Parses a Binance REST error body (<c>{"code":-2010,"msg":"..."}</c>) into its code and
+        /// message, or (null, null) when the content is empty or not that shape — which callers
+        /// must treat as "we don't actually know what happened", not as evidence of anything.
+        /// </summary>
+        private static (int? code, string message) TryParseBinanceError(string content)
+        {
+            if (string.IsNullOrWhiteSpace(content))
+            {
+                return (null, null);
+            }
+
+            try
+            {
+                var error = JsonConvert.DeserializeObject<Messages.ErrorMessage>(content);
+                return error == null ? ((int?)null, null) : (error.Code, error.Message);
+            }
+            catch (JsonException)
+            {
+                return (null, null);
+            }
+        }
+
+        /// <summary>
+        /// Whether a Binance REST error response confirms the exchange never accepted the order —
+        /// the only condition under which closing the ledger intent is safe.
+        /// </summary>
+        /// <remarks>
+        /// -2010 (NEW_ORDER_REJECTED) is Binance's one generic order-rejection code: it covers both
+        /// "Account has insufficient balance for requested action." (a genuine, confirmed
+        /// rejection) and "Duplicate order sent." (the opposite — this <c>clientOrderId</c> is
+        /// already live at the exchange, from this attempt or a prior one racing a crash). The code
+        /// alone cannot tell them apart; only the message text can. docs/api/spot/errors.md,
+        /// "Messages for -1010 ERROR_MSG_RECEIVED, -2010 NEW_ORDER_REJECTED, ...".
+        ///
+        /// A null code (content did not parse as a Binance error body — e.g. a proxy error page, or
+        /// an empty body from a response that never really completed) is treated the same way:
+        /// not confirmed. This function is intentionally conservative — a false "not confirmed"
+        /// costs an extra reconciliation call at the next startup; a false "confirmed" would erase
+        /// crash-window evidence for an order that actually reached the exchange.
+        /// </remarks>
+        internal static bool IsConfirmedRejection(int? code, string message)
+        {
+            if (code == null)
+            {
+                return false;
+            }
+
+            if (code == -2010 && message != null && message.IndexOf("duplicate", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return false;
+            }
 
             return true;
         }
