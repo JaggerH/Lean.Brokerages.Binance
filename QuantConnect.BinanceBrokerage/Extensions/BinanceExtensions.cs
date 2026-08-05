@@ -66,6 +66,7 @@ public static class BinanceExtensions
         return new OpenOrder
         {
             Id = execution.OrderId,
+            ClientOrderId = execution.ClientOrderId,
             Symbol = execution.Symbol,
             Price = execution.Price,
             // Spot sends stop price as "P"; Futures sends it as "sp"

@@ -367,7 +367,7 @@ namespace QuantConnect.Brokerages.Binance
             }
 
             var ledger = Ledger;
-            if (ledger != null && ledger.TryResolve(Market.Binance, brokerageOrderId, clientOrderId, out var entry))
+            if (ledger != null && ledger.TryResolve(MarketName, brokerageOrderId, clientOrderId, out var entry))
             {
                 if (CachedOrderIDs.TryGetValue(entry.LeanOrderId, out var fromLedger))
                 {

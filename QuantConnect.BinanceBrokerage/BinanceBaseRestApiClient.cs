@@ -353,7 +353,7 @@ namespace QuantConnect.Brokerages.Binance
             }
 
             var (errorCode, errorText) = TryParseBinanceError(response.Content);
-            if (IsConfirmedRejection(errorCode, errorText))
+            if (IsConfirmedRejection((int)response.StatusCode, errorCode, errorText))
             {
                 onConfirmedRejection?.Invoke();
             }
@@ -398,27 +398,67 @@ namespace QuantConnect.Brokerages.Binance
         /// the only condition under which closing the ledger intent is safe.
         /// </summary>
         /// <remarks>
+        /// This is a WHITELIST, not a blacklist: everything is treated as "not confirmed" unless it
+        /// positively matches one of the known-rejected shapes below. The failure mode of guessing
+        /// wrong in either direction is asymmetric — a false "not confirmed" costs one extra
+        /// reconciliation call at the next startup; a false "confirmed" erases crash-window
+        /// evidence for an order that may actually have reached the exchange. A blacklist defaults
+        /// to the expensive mistake for every response shape nobody has thought of yet; a whitelist
+        /// defaults to the cheap one.
+        ///
+        /// docs/api/spot/rest-api.md:117 — HTTP 5XX: "It is important to NOT treat this as a
+        /// failure operation; the execution status is UNKNOWN and could have been a success."
+        /// The same is true of a transport failure that never reached Binance at all (RestSharp
+        /// reports this as <c>StatusCode == 0</c> with no exception thrown — see
+        /// <see cref="ExecuteRestRequestInternal"/>).
+        ///
+        /// docs/api/spot/errors.md — a set of codes are documented as "execution status unknown",
+        /// not as rejections: -1000 UNKNOWN, -1001 DISCONNECTED, -1006 UNEXPECTED_RESP, -1007
+        /// TIMEOUT ("Send status unknown; execution status unknown"), -1008 SERVER_BUSY, -1016
+        /// SERVICE_SHUTTING_DOWN.
+        ///
+        /// A missing or unparseable code (content did not parse as a Binance error body — e.g. a
+        /// proxy error page, an empty body, or a body that parsed as JSON but had no "code" field —
+        /// surfaces here as 0, since <see cref="Messages.ErrorMessage.Code"/> is a non-nullable
+        /// int) means we don't know what happened and it is not evidence of anything.
+        ///
         /// -2010 (NEW_ORDER_REJECTED) is Binance's one generic order-rejection code: it covers both
         /// "Account has insufficient balance for requested action." (a genuine, confirmed
         /// rejection) and "Duplicate order sent." (the opposite — this <c>clientOrderId</c> is
         /// already live at the exchange, from this attempt or a prior one racing a crash). The code
-        /// alone cannot tell them apart; only the message text can. docs/api/spot/errors.md,
-        /// "Messages for -1010 ERROR_MSG_RECEIVED, -2010 NEW_ORDER_REJECTED, ...".
-        ///
-        /// A null code (content did not parse as a Binance error body — e.g. a proxy error page, or
-        /// an empty body from a response that never really completed) is treated the same way:
-        /// not confirmed. This function is intentionally conservative — a false "not confirmed"
-        /// costs an extra reconciliation call at the next startup; a false "confirmed" would erase
-        /// crash-window evidence for an order that actually reached the exchange.
+        /// alone cannot tell them apart; only the message text can, and that "duplicate" text is
+        /// not unique to -2010 — docs/api/spot/errors.md:367 documents the same message table for
+        /// -1010 ERROR_MSG_RECEIVED, -2010 NEW_ORDER_REJECTED, -2011 CANCEL_REJECTED, and -2038
+        /// ORDER_AMEND_REJECTED, so the "duplicate" check is not gated on any specific code.
         /// </remarks>
-        internal static bool IsConfirmedRejection(int? code, string message)
+        internal static bool IsConfirmedRejection(int httpStatus, int? code, string message)
         {
-            if (code == null)
+            // HTTP 5XX and a transport failure that produced no response at all (StatusCode == 0)
+            // both leave execution status unknown at the exchange.
+            if (httpStatus >= 500 || httpStatus == 0)
             {
                 return false;
             }
 
-            if (code == -2010 && message != null && message.IndexOf("duplicate", StringComparison.OrdinalIgnoreCase) >= 0)
+            // No code, or a code of 0 (ErrorMessage.Code defaults to 0 when the body parsed as JSON
+            // but had no "code" field) — we don't know what happened.
+            if (code == null || code == 0)
+            {
+                return false;
+            }
+
+            switch (code)
+            {
+                case -1000: // UNKNOWN
+                case -1001: // DISCONNECTED
+                case -1006: // UNEXPECTED_RESP
+                case -1007: // TIMEOUT
+                case -1008: // SERVER_BUSY
+                case -1016: // SERVICE_SHUTTING_DOWN
+                    return false;
+            }
+
+            if (message != null && message.IndexOf("duplicate", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return false;
             }

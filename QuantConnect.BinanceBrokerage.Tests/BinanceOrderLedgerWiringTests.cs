@@ -386,13 +386,13 @@ namespace QuantConnect.Brokerages.Binance.Tests
         public void IsConfirmedRejection_GenericBalanceRejection_ReturnsTrue()
         {
             Assert.IsTrue(BinanceBaseRestApiClient.IsConfirmedRejection(
-                -2010, "Account has insufficient balance for requested action."));
+                400, -2010, "Account has insufficient balance for requested action."));
         }
 
         [Test]
         public void IsConfirmedRejection_OtherErrorCode_ReturnsTrue()
         {
-            Assert.IsTrue(BinanceBaseRestApiClient.IsConfirmedRejection(-1013, "Filter failure: LOT_SIZE"));
+            Assert.IsTrue(BinanceBaseRestApiClient.IsConfirmedRejection(400, -1013, "Filter failure: LOT_SIZE"));
         }
 
         [Test]
@@ -401,13 +401,22 @@ namespace QuantConnect.Brokerages.Binance.Tests
             // -2010 is Binance's one generic order-rejection code and covers both a genuine
             // rejection AND "this clientOrderId is already in use" - the opposite of "not
             // accepted". Only the message text tells them apart. docs/api/spot/errors.md.
-            Assert.IsFalse(BinanceBaseRestApiClient.IsConfirmedRejection(-2010, "Duplicate order sent."));
+            Assert.IsFalse(BinanceBaseRestApiClient.IsConfirmedRejection(400, -2010, "Duplicate order sent."));
         }
 
         [Test]
         public void IsConfirmedRejection_DuplicateMessageMatchIsCaseInsensitive()
         {
-            Assert.IsFalse(BinanceBaseRestApiClient.IsConfirmedRejection(-2010, "DUPLICATE ORDER SENT."));
+            Assert.IsFalse(BinanceBaseRestApiClient.IsConfirmedRejection(400, -2010, "DUPLICATE ORDER SENT."));
+        }
+
+        [Test]
+        public void IsConfirmedRejection_DuplicateMessageNotGatedOnMinus2010()
+        {
+            // docs/api/spot/errors.md:367 documents the same "duplicate" message table for
+            // -1010 ERROR_MSG_RECEIVED, -2010 NEW_ORDER_REJECTED, -2011 CANCEL_REJECTED and
+            // -2038 ORDER_AMEND_REJECTED - the duplicate check must not be gated on -2010 alone.
+            Assert.IsFalse(BinanceBaseRestApiClient.IsConfirmedRejection(400, -1010, "Duplicate order sent."));
         }
 
         [Test]
@@ -416,7 +425,45 @@ namespace QuantConnect.Brokerages.Binance.Tests
             // code == null means the response body did not parse as a Binance error at all
             // (network hiccup, proxy error page, empty content) - ambiguous, must not close
             // the ledger; the next startup's OrderLedgerRecovery has to reconcile it instead.
-            Assert.IsFalse(BinanceBaseRestApiClient.IsConfirmedRejection(null, null));
+            Assert.IsFalse(BinanceBaseRestApiClient.IsConfirmedRejection(400, null, null));
+        }
+
+        [Test]
+        public void IsConfirmedRejection_CodeZero_ReturnsFalse()
+        {
+            // Messages.ErrorMessage.Code is a non-nullable int, so a body that parsed as JSON but
+            // had no "code" field (e.g. {}, a WAF/CDN error page, a gateway's {"error":"..."})
+            // surfaces here as 0 - not evidence the exchange rejected anything.
+            Assert.IsFalse(BinanceBaseRestApiClient.IsConfirmedRejection(400, 0, null));
+        }
+
+        [TestCase(500)]
+        [TestCase(502)]
+        [TestCase(503)]
+        public void IsConfirmedRejection_Http5xx_ReturnsFalse(int httpStatus)
+        {
+            // docs/api/spot/rest-api.md:117 - "It is important to NOT treat this as a failure
+            // operation; the execution status is UNKNOWN and could have been a success."
+            Assert.IsFalse(BinanceBaseRestApiClient.IsConfirmedRejection(httpStatus, -2010, "Account has insufficient balance for requested action."));
+        }
+
+        [Test]
+        public void IsConfirmedRejection_TransportFailure_HttpStatusZero_ReturnsFalse()
+        {
+            // RestSharp reports a transport-layer failure (never reached Binance) as
+            // StatusCode == 0, not as a thrown exception - see ExecuteRestRequestInternal.
+            Assert.IsFalse(BinanceBaseRestApiClient.IsConfirmedRejection(0, -2010, "Account has insufficient balance for requested action."));
+        }
+
+        [TestCase(-1000)] // UNKNOWN
+        [TestCase(-1001)] // DISCONNECTED
+        [TestCase(-1006)] // UNEXPECTED_RESP
+        [TestCase(-1007)] // TIMEOUT - "Send status unknown; execution status unknown"
+        [TestCase(-1008)] // SERVER_BUSY
+        [TestCase(-1016)] // SERVICE_SHUTTING_DOWN
+        public void IsConfirmedRejection_ExecutionStatusUnknownCodes_ReturnFalse(int code)
+        {
+            Assert.IsFalse(BinanceBaseRestApiClient.IsConfirmedRejection(400, code, "some message"));
         }
 
         // ------------------------------------------------------------------

@@ -61,8 +61,9 @@ namespace QuantConnect.Brokerages.Binance
         /// <summary>
         /// USD-M futures <c>newClientOrderId</c>: max 36 chars, wider charset than spot (adds
         /// <c>. : /</c>). Source: docs/api/futures/usdm-rest-api.yaml, <c>newClientOrderId</c>
-        /// x-description-cn. Applied to Coin-M futures too — no separate spec was found for it and
-        /// this shape is a superset of spot's, so it is the conservative choice.
+        /// x-description-cn. Applied to Coin-M futures too — docs/api/futures/coinm-rest-api.yaml:6704
+        /// and :7607 give Coin-M's own <c>newClientOrderId</c> the identical pattern
+        /// <c>^[\.A-Z\:/a-z0-9_-]{1,36}$</c>, so this is not a guess.
         /// </summary>
         private static readonly QuantConnect.Orders.Ledger.OrderKeyConstraint FuturesKeyConstraint =
             new QuantConnect.Orders.Ledger.OrderKeyConstraint(36, "^[\\.A-Z:/a-z0-9_-]+$");
@@ -73,6 +74,16 @@ namespace QuantConnect.Brokerages.Binance
         /// Logging it on every order would bury real errors under repeat noise on a busy strategy.
         /// </summary>
         private bool _ledgerWarningLogged;
+
+        /// <summary>
+        /// Same one-time-per-run treatment as <see cref="_ledgerWarningLogged"/>, for the other
+        /// reason <see cref="BuildClientOrderId"/> can return null: an order type this REST client
+        /// does not support a client key for (Futures algo/conditional orders — see
+        /// <see cref="BinanceBaseRestApiClient.SupportsClientOrderId"/>). Without this warning that
+        /// gap is silent: the order is placed with no ledger key at all, and a crash mid-flight
+        /// leaves no Intent for <c>OrderLedgerRecovery</c> to find.
+        /// </summary>
+        private bool _algoOrderLedgerWarningLogged;
 
         /// <summary>
         /// Cached because the getter on <see cref="AIAlgorithm"/> is not free to hit repeatedly
@@ -388,6 +399,17 @@ namespace QuantConnect.Brokerages.Binance
         {
             if (!ApiClient.SupportsClientOrderId(order.Type))
             {
+                if (!_algoOrderLedgerWarningLogged)
+                {
+                    _algoOrderLedgerWarningLogged = true;
+                    Log.Error($"BinanceBrokerage.BuildClientOrderId(): order type {order.Type} for order {order.Id} " +
+                              "routes through an endpoint this REST client does not support a ledger key for (Futures " +
+                              "algo/conditional orders use clientAlgoId, out of scope here) — no ledger key will be " +
+                              "sent. Fills for orders of this type placed this run cannot be attributed to a strategy " +
+                              "group after a restart, and a crash mid-flight leaves no evidence for OrderLedgerRecovery " +
+                              "to reconcile against. This is a one-time warning; every subsequent order of this kind " +
+                              "this run hits the same fallback.");
+                }
                 return null;
             }
 
@@ -406,7 +428,7 @@ namespace QuantConnect.Brokerages.Binance
             }
 
             var constraint = order.SecurityType == SecurityType.CryptoFuture ? FuturesKeyConstraint : SpotKeyConstraint;
-            return ledger.RegisterIntent(order, Market.Binance, constraint);
+            return ledger.RegisterIntent(order, MarketName, constraint);
         }
 
         /// <summary>
