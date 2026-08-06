@@ -144,6 +144,20 @@ namespace QuantConnect.Brokerages.Binance
                 case "EXPIRED":
                     action = ExecutionAction.Fill;
                     break;
+                // Self-trade prevention. docs/api/spot/enums.md:197 —「The order has expired due to
+                // STP」, paired with order status EXPIRED_IN_MATCH (enums.md:57). It is terminal:
+                // the order is off the book. Leaving it in ExecutionAction.None means OnFillOrder
+                // never runs, so Lean keeps believing the order is alive AND the ledger entry stays
+                // Acked forever (Compact can never clear it, every restart re-queries it).
+                // Same-account self-matching is the normal condition in a two-sided arbitrage
+                // strategy and Binance spot defaults most pairs to EXPIRE_MAKER, so this is not a
+                // corner case. Routing through Fill is right even though nothing filled:
+                // docs/api/spot/CHANGELOG.md:1505 says l/L/Y are always 0 on this event (the
+                // prevented amounts go to pl/pL/pY), and any earlier partial fills already arrived
+                // in their own TRADE events, so the resulting OrderEvent carries quantity 0.
+                case "TRADE_PREVENTION":
+                    action = ExecutionAction.Fill;
+                    break;
                 case "NEW":
                     action = ExecutionAction.NewOrder;
                     break;

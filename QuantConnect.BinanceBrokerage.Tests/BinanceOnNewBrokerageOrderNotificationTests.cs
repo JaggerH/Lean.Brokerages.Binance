@@ -305,6 +305,67 @@ namespace QuantConnect.Brokerages.Binance.Tests
         }
 
         /// <summary>
+        /// Self-trade prevention. docs/api/spot/enums.md:197 — execution type
+        /// <c>TRADE_PREVENTION</c>「The order has expired due to STP」; enums.md:57 — order status
+        /// <c>EXPIRED_IN_MATCH</c>「The order was expired by the exchange due to STP」. Both legs
+        /// have to work: an unrecognized execution type means OnFillOrder is never called at all,
+        /// and an unrecognized order status yields OrderStatus.None, whose IsClosed() is false, so
+        /// the ledger entry never closes either. Same-account self-matching is the normal condition
+        /// in a two-sided arbitrage strategy, and Binance spot defaults most pairs to EXPIRE_MAKER.
+        ///
+        /// Per docs/api/spot/CHANGELOG.md:1505, a TRADE_PREVENTION event always reports l/L/Y as 0
+        /// (the prevented amounts go to pl/pL/pY), so it is a terminal state with no quantity of
+        /// its own — any partial fills that happened earlier arrived in their own TRADE events.
+        /// </summary>
+        [Test]
+        public void TradePreventionExecution_RoutesToFillAndMapsToCanceled()
+        {
+            // executionReport for a resting maker order expired by STP (EXPIRE_MAKER).
+            var json = @"{
+                ""e"": ""executionReport"",
+                ""s"": ""BTCUSDT"", ""S"": ""SELL"", ""o"": ""LIMIT"",
+                ""q"": ""1.00000000"", ""p"": ""50000.00"",
+                ""x"": ""TRADE_PREVENTION"", ""X"": ""EXPIRED_IN_MATCH"",
+                ""i"": 4293153, ""c"": ""my-key"",
+                ""l"": ""0.00000000"", ""L"": ""0.00000000"", ""Y"": ""0.00000000"",
+                ""z"": ""0.00000000"", ""n"": ""0"", ""t"": -1,
+                ""T"": 1700000000000,
+                ""v"": 3, ""A"": ""1.00000000"", ""B"": ""1.00000000"",
+                ""pl"": ""1.00000000"", ""pL"": ""50000.00"", ""pY"": ""50000.00""
+            }";
+
+            var jObj = JObject.Parse(json);
+            Assert.IsTrue(BinanceBrokerage.TryGetExecution(jObj, out var execution, out var action));
+
+            Assert.AreEqual(ExecutionAction.Fill, action,
+                "TRADE_PREVENTION is a terminal state — dropping it into ExecutionAction.None means " +
+                "OnFillOrder never runs, Lean keeps believing the order is alive and the ledger entry " +
+                "stays Acked forever");
+            Assert.AreEqual(OrderStatus.Canceled, BinanceBrokerage.ConvertOrderStatus(execution.OrderStatus),
+                "EXPIRED_IN_MATCH is the exchange cancelling our order, not an invalid order");
+            Assert.IsTrue(BinanceBrokerage.ConvertOrderStatus(execution.OrderStatus).IsClosed(),
+                "IsClosed() is what gates the RecordClosed write — without it the ledger never converges");
+            Assert.AreEqual(0m, execution.LastExecutedQuantity,
+                "docs/api/spot/CHANGELOG.md:1505 — l/L/Y are always 0 on a TRADE_PREVENTION event; " +
+                "the prevented amount lives in pl/pL/pY and is not a fill");
+        }
+
+        /// <summary>
+        /// The status can also arrive without a TRADE_PREVENTION execution type — e.g. on a REST
+        /// query or a status-only report — so the mapping is asserted on its own too.
+        /// </summary>
+        [Test]
+        public void ConvertOrderStatus_ExpiredInMatch_MapsToCanceledWithExplanation()
+        {
+            var status = BinanceBrokerage.ConvertOrderStatus("EXPIRED_IN_MATCH", out var message);
+
+            Assert.AreEqual(OrderStatus.Canceled, status);
+            Assert.IsNotNull(message, "the reason must reach the algorithm — an STP cancel is not an ordinary cancel");
+            Assert.IsTrue(message.ToLowerInvariant().Contains("self-trade prevention"),
+                $"the message should name STP as the cause, was: {message}");
+        }
+
+        /// <summary>
         /// When Lean places an order via the REST API the brokerage registers the broker ID
         /// internally.  A subsequent <c>x:NEW</c> WS event for the same ID must NOT trigger
         /// <see cref="BinanceBrokerage.OnNewBrokerageOrderNotification"/> — otherwise Lean would

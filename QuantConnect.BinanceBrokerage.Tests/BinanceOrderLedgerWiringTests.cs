@@ -827,6 +827,45 @@ namespace QuantConnect.Brokerages.Binance.Tests
         }
 
         /// <summary>
+        /// End-to-end for the STP terminal state: an order the exchange expired due to self-trade
+        /// prevention must close its ledger entry just like an ordinary cancel does. Both halves of
+        /// the mapping have to be right for this to pass — the execution type (TRADE_PREVENTION →
+        /// Fill, otherwise OnFillOrder is never even reached) and the order status
+        /// (EXPIRED_IN_MATCH → Canceled, otherwise IsClosed() is false and nothing is written).
+        /// Same account on both sides of an arbitrage pair is the ordinary case, not an exotic one.
+        /// </summary>
+        [Test]
+        public void OnFillOrder_SelfTradePreventionExpiry_RecordsClosed()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger();
+            ledger.Seed(new LedgerEntry
+            {
+                ClientOrderId = "kStp",
+                LeanOrderId = 31,
+                Venue = Market.Binance,
+                State = LedgerEntryState.Acked,
+                ExchangeOrderId = "ex-stp"
+            });
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            var order = WithId(new MarketOrder(SpotSymbol, 1m, DateTime.UtcNow), 31);
+            brokerage.CachedOrderIDs.TryAdd(31, order);
+
+            OrderEvent raised = null;
+            brokerage.OrdersStatusChanged += (_, events) => raised = events.FirstOrDefault();
+
+            brokerage.OnFillOrder(BuildExecution("ex-stp", "kStp", "EXPIRED_IN_MATCH"));
+
+            Assert.AreEqual(new[] { "kStp" }, ledger.RecordClosedCalls,
+                "an STP expiry is terminal — without this write the entry sits on Acked forever");
+            Assert.IsNotNull(raised, "Lean must be told the order is gone, or it keeps treating it as live");
+            Assert.AreEqual(OrderStatus.Canceled, raised.Status);
+        }
+
+        /// <summary>
         /// The most common shape of a self-cancel: PlaceOrder's REST CancelOrder call fires
         /// OnOrderEvent(Canceled) synchronously, which sets order.Status = Canceled locally
         /// BEFORE the WS CANCELED echo (this OnFillOrder call) ever arrives. The dedup guard

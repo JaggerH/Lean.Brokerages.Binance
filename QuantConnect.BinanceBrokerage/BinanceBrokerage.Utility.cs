@@ -47,6 +47,16 @@ namespace QuantConnect.Brokerages.Binance
                 case "CANCELED":
                     return OrderStatus.Canceled;
 
+                // docs/api/spot/enums.md:57 —「The order was expired by the exchange due to STP」.
+                // The exchange took our order off the book; that is a cancel, not an invalid order.
+                // Without this case the status maps to OrderStatus.None, whose IsClosed() is false,
+                // so OnFillOrder never writes RecordClosed and the ledger entry stays Acked forever.
+                // The query path (BinanceBaseRestApiClient.ClientOrderIdQuery) already treats this
+                // status as terminal — the two paths must agree.
+                case "EXPIRED_IN_MATCH":
+                    message = "The order was expired by the exchange due to self-trade prevention (STP).";
+                    return OrderStatus.Canceled;
+
                 case "REJECTED":
                     return OrderStatus.Invalid;
                 case "EXPIRED":
