@@ -19,6 +19,7 @@ using System.Linq;
 using Newtonsoft.Json;
 using NUnit.Framework;
 using QuantConnect.Orders;
+using QuantConnect.Orders.Ledger;
 using Newtonsoft.Json.Linq;
 using System.Collections.Generic;
 using QuantConnect.Brokerages.Binance.Enums;
@@ -443,9 +444,16 @@ namespace QuantConnect.Brokerages.Binance.Tests
             public void TrackBrokerageId(string brokerageId, OrderStatus status) =>
                 _trackedIds[brokerageId] = status;
 
-            /// <inheritdoc/>
-            internal override Orders.Order GetLeanOrder(string brokerageOrderId, string clientOrderId, Symbol leanSymbol)
+            /// <summary>
+            /// Overrides the FOUR-argument overload, not the three-argument one. The three-arg
+            /// version just forwards here, so this covers both; overriding only the three-arg
+            /// version leaves every production caller on the inbound path (which needs the ledger
+            /// entry back) running the real implementation, which dereferences <c>_algorithm</c>
+            /// — null in these tests — and dies with a NullReferenceException.
+            /// </summary>
+            internal override Orders.Order GetLeanOrder(string brokerageOrderId, string clientOrderId, Symbol leanSymbol, out LedgerEntry entry)
             {
+                entry = null;
                 if (!string.IsNullOrEmpty(brokerageOrderId)
                     && !brokerageOrderId.Equals("0", StringComparison.OrdinalIgnoreCase)
                     && _trackedIds.TryGetValue(brokerageOrderId, out var status))

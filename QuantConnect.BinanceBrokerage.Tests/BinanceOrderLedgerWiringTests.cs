@@ -94,7 +94,17 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
             public List<(string ClientOrderId, string ExchangeOrderId)> RecordAckCalls { get; } = new();
             public List<string> RecordClosedCalls { get; } = new();
+            public List<(string ClientOrderId, string Reason)> RecordDeadCalls { get; } = new();
             public bool RecordAckReturns { get; set; } = true;
+
+            /// <summary>
+            /// This run's id. Deliberately NOT a constant empty string: production code is
+            /// required to compare <see cref="LedgerEntry.RunId"/> against this before trusting
+            /// <see cref="LedgerEntry.LeanOrderId"/>, and an empty/null RunId here would make a
+            /// stale entry (whose RunId is also empty by default) compare equal — the guard under
+            /// test would look correct while proving nothing.
+            /// </summary>
+            public string RunId { get; set; } = "run-fake-current";
 
             public string RegisterIntent(Order order, string venue, OrderKeyConstraint constraint)
             {
@@ -105,6 +115,9 @@ namespace QuantConnect.Brokerages.Binance.Tests
                     Venue = venue,
                     ClientOrderId = key,
                     LeanOrderId = order.Id,
+                    // RunId travels with LeanOrderId — RegisterIntent and Rebind are the only two
+                    // things that write either, exactly as the real OrderLedger does.
+                    RunId = this.RunId,
                     Symbol = order.Symbol?.Value,
                     Quantity = order.Quantity,
                     State = LedgerEntryState.Intent,
@@ -140,6 +153,17 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 return true;
             }
 
+            public bool RecordDead(string clientOrderId, string reason)
+            {
+                RecordDeadCalls.Add((clientOrderId, reason));
+                if (!_byKey.TryGetValue(clientOrderId, out var entry))
+                {
+                    return false;
+                }
+                entry.State = LedgerEntryState.Dead;
+                return true;
+            }
+
             public bool TryResolve(string venue, string exchangeOrderId, string clientOrderId, out LedgerEntry entry)
             {
                 entry = null;
@@ -172,6 +196,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 Venue = e.Venue,
                 ClientOrderId = e.ClientOrderId,
                 LeanOrderId = e.LeanOrderId,
+                RunId = e.RunId,
                 Symbol = e.Symbol,
                 Quantity = e.Quantity,
                 StrategyTag = e.StrategyTag,
@@ -190,6 +215,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
                     return false;
                 }
                 entry.LeanOrderId = newLeanOrderId;
+                entry.RunId = RunId;
                 return true;
             }
 
