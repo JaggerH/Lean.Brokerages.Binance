@@ -236,14 +236,18 @@ namespace QuantConnect.Brokerages.Binance.Tests
         // Binance would reply -1102 to every call and every intent would permanently QueryFailed.
         // ------------------------------------------------------------------
 
+        /// <summary>
+        /// Asserted as a whole literal, not parameter-by-parameter Contains: per-parameter checks
+        /// catch a misspelled name but not an EXTRA parameter, a reordering, or a stray separator —
+        /// and the string is signed, so anything the signature covers has to be exact. The OKX side
+        /// asserts the same way.
+        /// </summary>
         [Test]
-        public void BuildOrderQueryString_ContainsRequiredParameters()
+        public void BuildOrderQueryString_IsExactlyTheDocumentedRequest()
         {
             var query = BinanceBaseRestApiClient.BuildOrderQueryString("BTCUSDT", "712345678901234567", 1_700_000_000_000L);
 
-            Assert.IsTrue(query.Contains("symbol=BTCUSDT"), query);
-            Assert.IsTrue(query.Contains("origClientOrderId=712345678901234567"), query);
-            Assert.IsTrue(query.Contains("timestamp=1700000000000"), query);
+            Assert.AreEqual("symbol=BTCUSDT&origClientOrderId=712345678901234567&timestamp=1700000000000", query);
         }
 
         [Test]

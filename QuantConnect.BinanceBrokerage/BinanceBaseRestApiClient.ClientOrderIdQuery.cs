@@ -50,16 +50,27 @@ namespace QuantConnect.Brokerages.Binance
 
         /// <summary>
         /// Binance error code for "order was archived" — folded into <c>NotFound</c> alongside
-        /// <see cref="NoSuchOrderCode"/>, not treated as a separate/ambiguous outcome. Source:
-        /// docs/api/spot/errors.md:347-348 ("### -2026 ORDER_ARCHIVED" / "Order was canceled or
-        /// expired with no executed qty over 90 days ago and has been archived."). The predicate
-        /// this method's NotFound is built on is "this clientOrderId never moved money" — -2026's
-        /// own wording ("no executed qty") makes that MORE certain than -2013 does, not less:
-        /// -2013 just means "no such order id at all" (could in principle be a bad clientOrderId),
-        /// while -2026 confirms the venue once had the order, confirms it never filled, and only
-        /// discarded it because it aged out. Not folding this in would leave every intent whose
-        /// order aged past archival permanently stuck on QueryFailed/retry with no path to
-        /// convergence.
+        /// <see cref="NoSuchOrderCode"/>. Source: docs/api/spot/errors.md:347-348
+        /// ("### -2026 ORDER_ARCHIVED" / "Order was canceled or expired with no executed qty over
+        /// 90 days ago and has been archived.").
+        ///
+        /// Be clear about what this fold-in is and is not. -2026 says the venue DID once have this
+        /// order — the opposite direction from <c>Dead</c>, which means "confirmed it never reached
+        /// the venue". It agrees with -2013 on one thing only, that the order never moved money.
+        /// What makes returning NotFound safe here is not the code's semantics but the caller's
+        /// retention window: -2026 cannot appear until the order is 90 days old, and the Engine's
+        /// retention window for the binance/binanceus venues is 3 days
+        /// (<c>Engine/TransactionHandlers/OrderLedgerConvergence.cs</c>,
+        /// <c>VenueNotFoundRetention</c>), so this NotFound always lands past retention and the
+        /// Engine writes no terminal state from it.
+        ///
+        /// That is a real dependency, not a coincidence to be tidied away: **if anyone raises those
+        /// retention values to 90 days or more, this fold-in starts writing Dead for orders that
+        /// demonstrably reached the exchange.** The reverse pointer lives next to the numbers.
+        ///
+        /// Folding it in is still worth it in itself — it costs nothing today and keeps an aged
+        /// intent from sitting on QueryFailed/retry forever — but note that a past-retention
+        /// NotFound does not converge either, so this buys ordering and clarity, not convergence.
         /// </summary>
         internal const int OrderArchivedCode = -2026;
 

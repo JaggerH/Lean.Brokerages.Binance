@@ -291,6 +291,25 @@ namespace QuantConnect.Brokerages.Binance
         public virtual bool SupportsClientOrderId(OrderType orderType) => true;
 
         /// <summary>
+        /// Writes the ledger key into an outbound place-order body under the parameter name Binance
+        /// documents for it — <c>newClientOrderId</c>, docs/api/spot/rest-api.md:2153 ("A unique id
+        /// among open orders").
+        ///
+        /// Pulled out of <see cref="PlaceOrder"/> for the same reason
+        /// <c>OKXRestApiClient.BuildOrderQuery</c> was: PlaceOrder itself cannot be unit-tested
+        /// (it makes the REST call), and this one parameter name is the entire outbound half of the
+        /// key contract. Both the name and the gate matter — an order type routed through a
+        /// different endpoint (<see cref="SupportsClientOrderId"/>) must NOT receive this key.
+        /// </summary>
+        internal void ApplyClientOrderId(IDictionary<string, object> body, OrderType orderType, string clientOrderId)
+        {
+            if (!string.IsNullOrEmpty(clientOrderId) && SupportsClientOrderId(orderType))
+            {
+                body["newClientOrderId"] = clientOrderId;
+            }
+        }
+
+        /// <summary>
         /// Places a new order and assigns a new broker ID to the order
         /// </summary>
         /// <param name="order">The order to be placed</param>
@@ -317,11 +336,7 @@ namespace QuantConnect.Brokerages.Binance
         public bool PlaceOrder(Order order, string clientOrderId = null, Action<string> onAcknowledged = null, Action onConfirmedRejection = null)
         {
             var body = CreateOrderBody(order);
-
-            if (!string.IsNullOrEmpty(clientOrderId) && SupportsClientOrderId(order.Type))
-            {
-                body["newClientOrderId"] = clientOrderId;
-            }
+            ApplyClientOrderId(body, order.Type, clientOrderId);
 
             var request = new RestRequest($"{ApiPrefix}/{ResolveOrderEndpoint(order.Type)}", Method.POST);
 

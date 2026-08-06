@@ -317,6 +317,50 @@ namespace QuantConnect.Brokerages.Binance.Tests
             Assert.AreEqual(1, ledger.OpenIntents.Count);
         }
 
+        // ------------------------------------------------------------------
+        // ApplyClientOrderId — the OUTBOUND half of the key contract. Everything above proves the
+        // key gets MINTED; nothing proved it goes out under the name Binance expects. Doc:
+        // docs/api/spot/rest-api.md:2153 — "newClientOrderId | STRING | NO | A unique id among
+        // open orders."
+        // ------------------------------------------------------------------
+
+        [Test]
+        public void ApplyClientOrderId_WritesTheKeyUnderNewClientOrderId()
+        {
+            var body = new Dictionary<string, object> { { "symbol", "BTCUSDT" } };
+
+            NewSpotApiClient().ApplyClientOrderId(body, OrderType.Limit, "712345678901234567");
+
+            Assert.IsTrue(body.ContainsKey("newClientOrderId"),
+                $"the key must go out as newClientOrderId; body had: {string.Join(",", body.Keys)}");
+            Assert.AreEqual("712345678901234567", body["newClientOrderId"]);
+        }
+
+        [Test]
+        public void ApplyClientOrderId_NoKey_LeavesTheBodyUntouched()
+        {
+            var body = new Dictionary<string, object> { { "symbol", "BTCUSDT" } };
+
+            NewSpotApiClient().ApplyClientOrderId(body, OrderType.Limit, null);
+
+            Assert.AreEqual(1, body.Count, "no ledger key wired means the parameter is absent, not empty");
+        }
+
+        /// <summary>
+        /// Futures conditional orders route through the /algo endpoint, which keys on
+        /// <c>clientAlgoId</c>. Sending newClientOrderId there is not a silent no-op — the gate has
+        /// to hold on the outbound side too, not just where the key is minted.
+        /// </summary>
+        [Test]
+        public void ApplyClientOrderId_FuturesAlgoOrderType_DoesNotSendTheKey()
+        {
+            var body = new Dictionary<string, object> { { "symbol", "BTCUSDT" } };
+
+            NewFuturesApiClient().ApplyClientOrderId(body, OrderType.StopMarket, "712345678901234567");
+
+            Assert.IsFalse(body.ContainsKey("newClientOrderId"));
+        }
+
         [Test]
         public void BuildClientOrderId_Spot_UsesSpotConstraint()
         {
