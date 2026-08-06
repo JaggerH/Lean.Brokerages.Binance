@@ -257,7 +257,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
             // proves the value goes through Uri.EscapeDataString rather than being interpolated raw.
             var query = BinanceBaseRestApiClient.BuildOrderQueryString("BTCUSDT", "a b&c", 1L);
 
-            Assert.IsTrue(query.Contains("origClientOrderId=a%20b%26c"), query);
+            Assert.AreEqual("symbol=BTCUSDT&origClientOrderId=a%20b%26c&timestamp=1", query);
         }
 
         private static readonly RateGate NoOpRateGate = new RateGate(1000, TimeSpan.FromSeconds(1));

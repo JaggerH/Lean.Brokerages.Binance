@@ -297,8 +297,7 @@ namespace QuantConnect.Brokerages.Binance
                 }
                 if (order == null)
                 {
-                    // not our order, nothing else to do here
-                    Log.Error($"BinanceBrokerage.OnFillOrder(): order not found: {data.OrderId}[AlgoOrderId: {data.AlgoOrderId}");
+                    ReportUnresolvedReport(data.ClientOrderId, data.OrderId, data.AlgoOrderId, entry, nameof(OnFillOrder));
                     return;
                 }
 
@@ -487,6 +486,57 @@ namespace QuantConnect.Brokerages.Binance
         /// on the user-data-stream thread, so this must be concurrency-safe; only the keys matter.
         /// </summary>
         private readonly ConcurrentDictionary<string, byte> _reportedStaleRunIdKeys = new();
+
+        /// <summary>
+        /// clOrdIds already reported this run as "shaped like ours but the ledger doesn't know it".
+        /// Same reason as <see cref="_reportedStaleRunIdKeys"/>: one such order fills repeatedly, and
+        /// the key must be per-clOrdId so a second bad key is not silenced by the first.
+        /// </summary>
+        private readonly ConcurrentDictionary<string, byte> _reportedUnknownOwnKeys = new();
+
+        /// <summary>
+        /// 一条入站回报解析不到本地订单，有三种成因，处置**完全相反**，所以日志必须能分辨——
+        /// 一句 "order not found" 会让「账本损坏 / 第二个引擎在写同一本账」和「有人在币安 App
+        /// 手工下了一单」长得一模一样。判据是 <see cref="OrderKeyGenerator.IsOurs"/>：钥匙形状
+        /// 只回答"这把钥匙是不是我们发的"，OKX 侧 HandleOrderUpdate 用的是同一条判据。
+        ///
+        /// 1. 账本认得它，但本地查不到那个订单号 → Rebind 映射失效，成交归属不可信。
+        /// 2. 形状是我们的、账本却不认识 → 账本丢了写入，或存在第二个写者：**停机级**，
+        ///    走 <see cref="Brokerage.OnMessage"/> 让人看见（Log 会被刷过去；注意不能用
+        ///    IResultHandler.BrokerageMessage，那两个实现都是 NOP）。
+        /// 3. 不是我们的形状 → App 手工单 / 升级前的裸 id 单，正常收编，不该报警。
+        /// </summary>
+        private void ReportUnresolvedReport(string clientOrderId, string brokerageOrderId, string algoOrderId,
+            LedgerEntry entry, string callerName)
+        {
+            if (entry != null)
+            {
+                Log.Error($"BinanceBrokerage.{callerName}(): ledger resolved clOrdId {clientOrderId} " +
+                          $"(broker id {brokerageOrderId}) to lean order {entry.LeanOrderId}, but no such order " +
+                          "exists locally — the Rebind mapping is stale; do not trust fill attribution");
+                return;
+            }
+
+            if (OrderKeyGenerator.IsOurs(clientOrderId))
+            {
+                if (_reportedUnknownOwnKeys.TryAdd(clientOrderId, 0))
+                {
+                    OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Error, "UnknownOwnClientOrderId",
+                        $"BinanceBrokerage.{callerName}(): clOrdId {clientOrderId} (broker id {brokerageOrderId}) " +
+                        "carries our key shape but this run's ledger has no record of it. Two possibilities, and " +
+                        "they need opposite responses: grep this id in the ledger's orders.jsonl — if it IS there, " +
+                        "the ledger lost a write or a second writer exists (STOP TRADING); if it is NOT, it's a " +
+                        "leftover report from a previous run and can be left to reconciliation. " +
+                        "(Reported once per client order id per run.)"));
+                }
+                return;
+            }
+
+            // 不是我方形状：Binance App 手工单、升级前的裸 id 单。留一条痕迹，不静默丢。
+            Log.Trace($"BinanceBrokerage.{callerName}(): ignoring report not shaped like our client order id — " +
+                      $"clOrdId {clientOrderId}, broker id {brokerageOrderId} (AlgoOrderId {algoOrderId}) " +
+                      "(manual order placed on the exchange, or a pre-upgrade bare id)");
+        }
 
         /// <summary>
         /// Is this entry's <see cref="LedgerEntry.LeanOrderId"/> meaningful in THIS run?

@@ -871,6 +871,80 @@ namespace QuantConnect.Brokerages.Binance.Tests
             Assert.IsEmpty(ledger.RecordAckCalls, "an already-Acked entry must not be re-acked");
         }
 
+        /// <summary>
+        /// 一条解析不到本地订单的回报有两种成因，处置完全相反：钥匙形状是我们的却查无 = 账本
+        /// 丢了写入或存在第二个写者（停机级）；不是我们的形状 = App 手工单，正常。原来两者共用
+        /// 一句 "order not found"，日志里长得一模一样。判据是 OrderKeyGenerator.IsOurs，与 OKX 侧
+        /// HandleOrderUpdate 同一条。告警必须走 OnMessage —— Log 会被刷过去，而
+        /// IResultHandler.BrokerageMessage 的两个实现都是 NOP。
+        /// </summary>
+        [Test]
+        public void OnFillOrder_UnresolvedReportCarryingOurKeyShape_RaisesBrokerageMessageOncePerKey()
+        {
+            var ourKey = OrderKeyGenerator.Build(41, 7);
+            var otherOurKey = OrderKeyGenerator.Build(42, 7);
+            var brokerage = NewBrokerageWithNoResolvableOrders();
+
+            var messages = new List<BrokerageMessageEvent>();
+            brokerage.Message += (_, e) => messages.Add(e);
+
+            brokerage.OnFillOrder(BuildExecution("ex-unknown", ourKey, "FILLED"));
+            brokerage.OnFillOrder(BuildExecution("ex-unknown", ourKey, "FILLED"));
+
+            Assert.AreEqual(1, messages.Count(m => m.Code == "UnknownOwnClientOrderId"),
+                "our own key that the ledger does not know is a halt condition — it must surface as a " +
+                "BrokerageMessageEvent, and exactly once per key (one such order fills repeatedly)");
+            Assert.AreEqual(BrokerageMessageType.Error, messages.Single(m => m.Code == "UnknownOwnClientOrderId").Type);
+            Assert.IsTrue(messages.Single(m => m.Code == "UnknownOwnClientOrderId").Message.Contains(ourKey),
+                "the message must name the key so it can be grepped in orders.jsonl");
+
+            brokerage.OnFillOrder(BuildExecution("ex-unknown-2", otherOurKey, "FILLED"));
+
+            Assert.AreEqual(2, messages.Count(m => m.Code == "UnknownOwnClientOrderId"),
+                "dedupe is per clOrdId, not a per-process bool — a second unknown key must still be reported");
+        }
+
+        /// <summary>
+        /// 反向锁：不是我们形状的 clOrdId（币安 App 手工单、升级前的裸 id 单）是正常现象，
+        /// 报警等于把这条告警变成噪音，几天后没人再看它。
+        /// </summary>
+        [TestCase("web_4f2a9c1b")]
+        [TestCase("6")]
+        [TestCase("")]
+        public void OnFillOrder_UnresolvedReportNotOurKeyShape_DoesNotRaiseBrokerageMessage(string clientOrderId)
+        {
+            var brokerage = NewBrokerageWithNoResolvableOrders();
+
+            var messages = new List<BrokerageMessageEvent>();
+            brokerage.Message += (_, e) => messages.Add(e);
+
+            brokerage.OnFillOrder(BuildExecution("ex-manual", clientOrderId, "FILLED"));
+
+            Assert.IsEmpty(messages,
+                "a manual order placed in the Binance app is not evidence of ledger corruption — alarming on it " +
+                "turns the halt-level signal into noise");
+        }
+
+        /// <summary>
+        /// 一个既没有账本条目、也没有任何本地订单能匹配 broker id 的 brokerage：入站回报走到
+        /// "解析不到"那条分支。Transactions 必须真的接上并返回空——不接的话是 NPE 而不是被测行为。
+        /// </summary>
+        private static BinanceBrokerage NewBrokerageWithNoResolvableOrders()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger(); // empty — nothing seeded
+
+            var orderProcessor = new Mock<IOrderProcessor>();
+            orderProcessor.Setup(x => x.GetOrdersByBrokerageId(It.IsAny<string>())).Returns(new List<Order>());
+            var transactions = NewTransactions(orderProcessor.Object);
+
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            algorithm.Setup(a => a.Transactions).Returns(transactions);
+            SetAlgorithm(brokerage, algorithm.Object);
+            return brokerage;
+        }
+
         [Test]
         public void OnFillOrder_FillReachesTerminalState_RecordsClosed()
         {
