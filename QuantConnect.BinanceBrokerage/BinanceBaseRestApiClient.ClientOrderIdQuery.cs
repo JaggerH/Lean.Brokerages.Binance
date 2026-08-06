@@ -109,21 +109,22 @@ namespace QuantConnect.Brokerages.Binance
             "FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"
         };
 
-        /// <summary>
-        /// The futures queryOrder retention window, both numbers from the same source: this
-        /// contract only guarantees a "not found" answer is stable once BOTH the "no executed
-        /// qty" leg AND the age leg clear. Source: docs/api/futures/usdm-rest-api.yaml:10713-10716
-        /// (queryOrder description): "These orders will not be found: order status is CANCELED or
-        /// EXPIRED AND order has NO filled trade AND created time + 3 days &lt; current time" OR
-        /// "order create time + 90 days &lt; current time". A caller reasoning about "is it safe to
-        /// treat an aged, unfilled cancel/expire as gone" must use 3 days, not 90 — 90 is the
-        /// unconditional cutoff that applies regardless of fill state, not the no-fill-specific
-        /// one.
-        /// </summary>
-        internal const int RetentionNoFillAfterDays = 3;
-
-        /// <summary>See <see cref="RetentionNoFillAfterDays"/> — the unconditional cutoff.</summary>
-        internal const int RetentionUnconditionalAfterDays = 90;
+        // Binance's queryOrder retention window, recorded here as a comment on purpose.
+        //
+        // Source: docs/api/futures/usdm-rest-api.yaml:10713-10716 (queryOrder description) —
+        // "These orders will not be found: order status is CANCELED or EXPIRED AND order has NO
+        // filled trade AND created time + 3 days < current time" OR "order create time + 90 days
+        // < current time". Anyone reasoning about "is it safe to treat an aged, unfilled
+        // cancel/expire as gone" must use 3 days, not 90: 90 is the unconditional cutoff that
+        // applies regardless of fill state, not the no-fill-specific one.
+        //
+        // Not constants. The only consumer of these numbers is the Engine
+        // (Engine/TransactionHandlers/OrderLedgerConvergence.cs, VenueNotFoundRetention), which
+        // lives in a different solution and cannot reference this assembly — the dependency
+        // direction is brokerages implementing Engine interfaces, never the reverse. As `const`
+        // they had zero callers and zero test references: a comment wearing a compiler's clothes,
+        // which reads like a wired-up value and is not one. The Engine keeps its own copy of these
+        // facts with its own citation; the two have to be synced by hand.
 
         /// <summary>
         /// Asks Binance whether it has an order under <paramref name="clientOrderId"/>, for the
