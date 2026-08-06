@@ -421,7 +421,8 @@ namespace QuantConnect.Brokerages.Binance
             }
 
             var ledger = Ledger;
-            if (ledger != null && ledger.TryResolve(MarketName, brokerageOrderId, clientOrderId, out entry))
+            if (ledger != null && ledger.TryResolve(MarketName, brokerageOrderId, clientOrderId, out entry)
+                && IsThisRunsOrderNumber(ledger, entry, brokerageOrderId))
             {
                 if (CachedOrderIDs.TryGetValue(entry.LeanOrderId, out var fromLedger))
                 {
@@ -464,6 +465,38 @@ namespace QuantConnect.Brokerages.Binance
                 return byIdOnly.FirstOrDefault();
             }
             return candidates.FirstOrDefault(order => order.Symbol == leanSymbol);
+        }
+
+        /// <summary>
+        /// Is this entry's <see cref="LedgerEntry.LeanOrderId"/> meaningful in THIS run?
+        ///
+        /// LEAN order numbers restart at 1 every run and only entries LEAN adopts this run get
+        /// rebound, so an entry left behind by a previous run — one that finished at the venue
+        /// during the downtime, so it was never in open orders and never went through Rebind —
+        /// still carries the old run's number. Using it resolves to whatever unrelated order holds
+        /// that number now; in an arbitrage system that is usually the same symbol, so even the
+        /// symbol guard below passes and the fill is booked onto the wrong order in silence.
+        /// The contract lives on <see cref="LedgerEntry.RunId"/>.
+        ///
+        /// Only the ORDER NUMBER is invalidated. The entry itself is still handed back to the
+        /// caller, whose RecordAck backfill is keyed on clOrdId — globally unique, run-independent.
+        /// </summary>
+        private bool IsThisRunsOrderNumber(IOrderLedger ledger, LedgerEntry entry, string brokerageOrderId)
+        {
+            if (string.Equals(entry.RunId, ledger.RunId, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            OnMessage(new BrokerageMessageEvent(
+                BrokerageMessageType.Warning,
+                "StaleLedgerRunId",
+                $"BinanceBrokerage.GetLeanOrder(): ledger entry {entry.ClientOrderId} (broker id " +
+                $"{brokerageOrderId}) was written by run '{entry.RunId}', not this run '{ledger.RunId}' — " +
+                $"its LeanOrderId {entry.LeanOrderId} means nothing here, so the report is NOT being " +
+                "attributed through it. This entry was never reconciled at startup; check why " +
+                "OrderLedgerConvergence left it open."));
+            return false;
         }
 
         /// <summary>

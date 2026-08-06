@@ -219,8 +219,17 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 return true;
             }
 
-            /// <summary>Test seam: directly seed an entry, bypassing RegisterIntent's key generation.</summary>
-            public void Seed(LedgerEntry entry) => _byKey[entry.ClientOrderId] = entry;
+            /// <summary>
+            /// Test seam: directly seed an entry, bypassing RegisterIntent's key generation.
+            /// A seeded entry with no RunId gets THIS run's — a real entry always carries the run
+            /// that wrote its LeanOrderId, and leaving it null would hand every test the
+            /// previous-run shape by accident. A test that wants a stale entry sets RunId itself.
+            /// </summary>
+            public void Seed(LedgerEntry entry)
+            {
+                entry.RunId ??= RunId;
+                _byKey[entry.ClientOrderId] = entry;
+            }
 
             public void Compact(DateTime beforeUtc) { }
             public void SyncToDisk() { }
@@ -606,6 +615,50 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
             Assert.IsNotNull(resolved, "the adopted order must resolve via Transactions.GetOrderById, not be dropped as stale");
             Assert.AreEqual(11, resolved.Id);
+        }
+
+        /// <summary>
+        /// LEAN order numbers restart at 1 every run, so an entry left behind by a PREVIOUS run
+        /// (finished at the venue during downtime, therefore never adopted and never Rebind-ed)
+        /// still carries that run's LeanOrderId. Trusting it books a late report onto whichever
+        /// unrelated order happens to hold that number now — and in an arbitrage system that is
+        /// usually the same symbol, so the symbol guard passes too. See LedgerEntry.RunId.
+        /// </summary>
+        [Test]
+        public void GetLeanOrder_LedgerEntryFromPreviousRun_DoesNotResolveToThisRunsOrder()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger { RunId = "run-B" };
+            ledger.Seed(new LedgerEntry
+            {
+                ClientOrderId = "kStale",
+                LeanOrderId = 7,
+                RunId = "run-A",              // written by the PREVIOUS run
+                Venue = Market.Binance,
+                State = LedgerEntryState.Acked,
+                ExchangeOrderId = "ex-stale"
+            });
+
+            // This run's order 7 is an unrelated order on the SAME symbol — the collision a symbol
+            // guard cannot catch. It is reachable both through CachedOrderIDs and Transactions, so
+            // the test fails if either lookup is left ungated.
+            var thisRunsOrder7 = WithId(new MarketOrder(SpotSymbol, 99m, DateTime.UtcNow), 7);
+            brokerage.CachedOrderIDs.TryAdd(7, thisRunsOrder7);
+            var processor = new FakeOrderProcessor();
+            processor.AddOrder(thisRunsOrder7);
+            var transactions = NewTransactions(processor);
+
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            algorithm.Setup(a => a.Transactions).Returns(transactions);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            var resolved = brokerage.GetLeanOrder("ex-stale", "kStale", SpotSymbol, out var entry);
+
+            Assert.IsNull(resolved,
+                "a previous run's LeanOrderId must not resolve to this run's order that happens to share the number");
+            Assert.IsNotNull(entry,
+                "the entry itself is still handed back — RecordAck is keyed on clOrdId and stays valid across runs");
         }
 
         [Test]
