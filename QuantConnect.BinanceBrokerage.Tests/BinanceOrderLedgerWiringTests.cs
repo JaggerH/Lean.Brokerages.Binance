@@ -705,6 +705,57 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 "the entry itself is still handed back — RecordAck is keyed on clOrdId and stays valid across runs");
         }
 
+        /// <summary>
+        /// A stale entry is not a one-shot event: an order still alive at the venue but never
+        /// adopted this run produces one report per fill, and BrokerageMessageType.Warning reaches
+        /// the algorithm as an Error. Dedupe per clOrdId — per-entity, never a per-process bool,
+        /// so a second stale key is still reported.
+        /// </summary>
+        [Test]
+        public void GetLeanOrder_LedgerEntryFromPreviousRun_WarnsOncePerClientOrderId()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger { RunId = "run-B" };
+            ledger.Seed(new LedgerEntry
+            {
+                ClientOrderId = "kStaleRepeat",
+                LeanOrderId = 7,
+                RunId = "run-A",
+                Venue = Market.Binance,
+                State = LedgerEntryState.Acked,
+                ExchangeOrderId = "ex-stale-repeat"
+            });
+            ledger.Seed(new LedgerEntry
+            {
+                ClientOrderId = "kStaleOther",
+                LeanOrderId = 8,
+                RunId = "run-A",
+                Venue = Market.Binance,
+                State = LedgerEntryState.Acked,
+                ExchangeOrderId = "ex-stale-other"
+            });
+
+            var transactions = NewTransactions(new FakeOrderProcessor());
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            algorithm.Setup(a => a.Transactions).Returns(transactions);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            var messages = new List<BrokerageMessageEvent>();
+            brokerage.Message += (_, e) => messages.Add(e);
+
+            brokerage.GetLeanOrder("ex-stale-repeat", "kStaleRepeat", SpotSymbol);
+            brokerage.GetLeanOrder("ex-stale-repeat", "kStaleRepeat", SpotSymbol);
+
+            Assert.AreEqual(1, messages.Count(m => m.Code == "StaleLedgerRunId"),
+                "the same stale key must warn once per run — every report otherwise becomes an algorithm Error");
+
+            brokerage.GetLeanOrder("ex-stale-other", "kStaleOther", SpotSymbol);
+
+            Assert.AreEqual(2, messages.Count(m => m.Code == "StaleLedgerRunId"),
+                "dedupe is per clOrdId, not a per-process bool — a second stale entry must still be reported");
+        }
+
         [Test]
         public void GetLeanOrder_NoLedgerEntry_FallsBackToLegacyBrokerIdMatch()
         {

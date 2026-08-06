@@ -22,6 +22,7 @@ using QuantConnect.Orders.Fees;
 using QuantConnect.Orders.Ledger;
 using QuantConnect.Securities;
 using System;
+using System.Collections.Concurrent;
 using Newtonsoft.Json.Linq;
 using QuantConnect.Data;
 using System.Linq;
@@ -482,6 +483,12 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// clOrdIds already reported this run as belonging to a previous run's entry. Reports arrive
+        /// on the user-data-stream thread, so this must be concurrency-safe; only the keys matter.
+        /// </summary>
+        private readonly ConcurrentDictionary<string, byte> _reportedStaleRunIdKeys = new();
+
+        /// <summary>
         /// Is this entry's <see cref="LedgerEntry.LeanOrderId"/> meaningful in THIS run?
         ///
         /// LEAN order numbers restart at 1 every run and only entries LEAN adopts this run get
@@ -502,14 +509,21 @@ namespace QuantConnect.Brokerages.Binance
                 return true;
             }
 
-            OnMessage(new BrokerageMessageEvent(
-                BrokerageMessageType.Warning,
-                "StaleLedgerRunId",
-                $"BinanceBrokerage.GetLeanOrder(): ledger entry {entry.ClientOrderId} (broker id " +
-                $"{brokerageOrderId}) was written by run '{entry.RunId}', not this run '{ledger.RunId}' — " +
-                $"its LeanOrderId {entry.LeanOrderId} means nothing here, so the report is NOT being " +
-                "attributed through it. This entry was never reconciled at startup; check why " +
-                "OrderLedgerConvergence left it open."));
+            // An order still alive at the venue but never adopted this run hits this on EVERY report,
+            // and Warning reaches the algorithm as an Error through DefaultBrokerageMessageHandler —
+            // one error per fill without dedupe. The key must be the clOrdId: a process-wide bool
+            // would silence the second stale entry entirely.
+            if (_reportedStaleRunIdKeys.TryAdd(entry.ClientOrderId, 0))
+            {
+                OnMessage(new BrokerageMessageEvent(
+                    BrokerageMessageType.Warning,
+                    "StaleLedgerRunId",
+                    $"BinanceBrokerage.GetLeanOrder(): ledger entry {entry.ClientOrderId} (broker id " +
+                    $"{brokerageOrderId}) was written by run '{entry.RunId}', not this run '{ledger.RunId}' — " +
+                    $"its LeanOrderId {entry.LeanOrderId} means nothing here, so the report is NOT being " +
+                    "attributed through it. This entry was never reconciled at startup; check why " +
+                    "OrderLedgerConvergence left it open. (Reported once per client order id per run.)"));
+            }
             return false;
         }
 
