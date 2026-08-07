@@ -116,6 +116,32 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         private IAlgorithm _algorithm;
+
+        /// <summary>
+        /// True when this instance was built to carry market data only and will never place an
+        /// order: no algorithm was injected.
+        /// </summary>
+        /// <remarks>
+        /// A live run legitimately holds TWO instances of this brokerage, and that is the official
+        /// model rather than a misconfiguration. <c>live-mode-brokerage: CompositeBrokerage</c>
+        /// trades through the inner instance built by <c>BinanceBrokerageFactory.CreateBrokerage</c>,
+        /// which is handed the algorithm; <c>data-queue-handler: ['BinanceBrokerage', …]</c> makes
+        /// the engine build a second one through <see cref="SetJob"/>, whose <see cref="SetJobInit"/>
+        /// passes <c>algorithm: null</c> because there is nothing for it to trade with. "Was an
+        /// algorithm injected" is not a heuristic - it is the one difference between the two paths,
+        /// and <see cref="Initialize"/> already keys the user data stream off it (only an instance
+        /// with an algorithm ever allocates a listen key), which is why this brokerage has not been
+        /// heard raising false alarms. This makes that contract explicit and enforced at the entry
+        /// point rather than implied by where the stream happens to be connected.
+        ///
+        /// WHY NOT <c>Ledger == null</c>. That is true of two states that need OPPOSITE responses:
+        /// this one (nothing to record, so silence is correct) and a real trading instance whose
+        /// ledger failed to wire up (the loudest thing this system can say). The "no OrderLedger
+        /// wired" error in <see cref="BuildClientOrderId"/> stays exactly as it is - only an
+        /// instance that places orders ever reaches it.
+        /// </remarks>
+        private bool IsDataQueueHandlerOnly => _algorithm == null;
+
         private SymbolPropertiesDatabaseSymbolMapper _symbolMapper;
 
         // Binance allows 5 messages per second, but we still get rate limited if we send a lot of messages at that rate

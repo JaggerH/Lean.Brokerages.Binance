@@ -40,7 +40,11 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         protected readonly object TickLocker = new object();
 
-        private void OnUserMessage(WebSocketMessage webSocketMessage)
+        /// <summary>
+        /// Entry point for everything the private user data stream says. Internal rather than
+        /// private so the market-data-only guard below can be tested at the boundary it defends.
+        /// </summary>
+        internal void OnUserMessage(WebSocketMessage webSocketMessage)
         {
             var e = (WebSocketClientWrapper.TextMessage)webSocketMessage.Data;
 
@@ -58,6 +62,17 @@ namespace QuantConnect.Brokerages.Binance
                 {
                     var error = objError.ToObject<ErrorMessage>();
                     OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Error, error.Code, error.Message));
+                    return;
+                }
+
+                // 行情专用实例不处理私有订单回报。它没有算法、没有账本、没有自己的单，唯一能做的
+                // 事就是对交易实例的单发假警报——OnFillOrder 会对每一张单发出 UnknownOwnClientOrderId
+                // （停机级）告警，真正的停机信号就淹死在里面了。判据是构造形态（是否被注入算法），
+                // 不是 Ledger 是否为空：会交易但账本没接上的实例必须继续吵。见 IsDataQueueHandlerOnly。
+                // 今天这条分支走不到（Initialize 只在有算法时才连用户数据流），把它写成显式契约而不是
+                // 依赖"流恰好没连上"这个巧合——data-queue-handler 这份列表里的实例是有凭据的。
+                if (IsDataQueueHandlerOnly)
+                {
                     return;
                 }
 
