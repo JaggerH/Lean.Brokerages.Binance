@@ -347,7 +347,16 @@ namespace QuantConnect.Brokerages.Binance
                     order.Id, order.Symbol, updTime, status,
                     data.Direction, fillPrice, fillQuantity,
                     orderFee, message
-                );
+                )
+                {
+                    // 这一行是"成交不被重复补记"的全部依据。对账（ReconcilableBrokerageTransactionHandler）
+                    // 每分钟拉一次成交历史，用 ExecutionId 字符串相等去比对本地已有事件；WS 这边不设，
+                    // 两边就永远匹配不上，每一笔 WS 已记的成交都会被当成"漏掉的"再补记一次，仓位翻倍
+                    // 且全程无报错。格式必须与 AccountTrade.ExecutionId 逐字一致——所以两边都只调
+                    // QualifyExecutionId，不许任何一侧自己拼。symbol 用币安原始符号（data.Symbol），
+                    // 不是 LEAN 的 Symbol：成交历史那端只知道原始符号。
+                    ExecutionId = BinanceFillExtensions.QualifyExecutionId(data.Symbol, data.TradeId)
+                };
 
                 OnOrderEvent(orderEvent);
             }

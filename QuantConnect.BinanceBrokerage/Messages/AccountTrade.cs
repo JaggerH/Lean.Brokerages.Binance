@@ -15,6 +15,7 @@
 
 using System;
 using Newtonsoft.Json;
+using QuantConnect.Brokerages.Binance.Extensions;
 
 namespace QuantConnect.Brokerages.Binance.Messages
 {
@@ -108,7 +109,13 @@ namespace QuantConnect.Brokerages.Binance.Messages
         /// symbol is part of the key - two venues' or two symbols' trade 41 must not dedupe against
         /// each other in <c>ReconcilableBrokerageTransactionHandler</c>.
         /// </summary>
-        public string ExecutionId => $"{Symbol}-{Id}";
+        /// <remarks>
+        /// Built by <see cref="BinanceFillExtensions.QualifyExecutionId"/>, which the websocket
+        /// fill path calls too. Do not inline the format here: the two paths report the same fill
+        /// and dedupe by string equality, so a spelling that lives in two places will drift and
+        /// every websocket fill will be replayed by reconciliation.
+        /// </remarks>
+        public string ExecutionId => BinanceFillExtensions.QualifyExecutionId(Symbol, Id.ToStringInvariant());
 
         /// <summary>Fill time as UTC.</summary>
         public DateTime TimeUtc => QuantConnect.Time.UnixMillisecondTimeStampToDateTime(Time);
