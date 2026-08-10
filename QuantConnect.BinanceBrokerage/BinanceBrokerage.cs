@@ -833,7 +833,10 @@ namespace QuantConnect.Brokerages.Binance
             // ValidateSubscription();
 
             _webApiRateLimiter = GetRateLimiter(job?.DeploymentTarget ?? DeploymentTarget.LocalPlatform);
-            base.Initialize(orderWsUrl, new WebSocketClientWrapper(), null, apiKey, apiSecret);
+            // (HttpClient)null, not bare null: the IRestClient overload still exists but is deprecated,
+            // and a bare null is ambiguous between the two. Binance builds its own REST calls, so
+            // either overload would do nothing here - pinning to HttpClient avoids the deprecated path.
+            base.Initialize(orderWsUrl, new WebSocketClientWrapper(), (System.Net.Http.HttpClient)null, apiKey, apiSecret);
             _job = job;
             _algorithm = algorithm;
             _aggregator = aggregator;
