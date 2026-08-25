@@ -310,32 +310,34 @@ namespace QuantConnect.Brokerages.Binance
                 {
                     order = GetLeanOrder(data.OrderId, data.ClientOrderId, leanSymbol, out entry);
                 }
+
+                // 闭账凭回报，归属凭 RunId，两者解耦（spec:
+                // Lean docs/superpowers/specs/2026-08-26-ledger-close-on-late-terminal-report.md）。
+                // 账本命中（entry != null）就补记，不以解析出本地订单为前提——RunId 守卫拦下的
+                // 迟到回报、Rebind 映射失效的回报，都照样按 clOrdId 写：
+                // - RecordAck：回报证明这单到了交易所（携带 data.OrderId）。条目还停在 Intent
+                //   说明 PlaceOrder 的 REST ack 因超时/网络错丢了，不补记则每次启动都触发洗不掉
+                //   的告警。已 Acked 的条目不重复调用（RecordAckOrAlarm 内部用 entry 判断）。
+                // - RecordClosed：回报宣告终态就是"已在场所终结"的证据，不写则 Compact 永远
+                //   无货可清、条目永久卡在 Acked。必须在下面的"重复撤单"早退之前写：REST
+                //   CancelOrder 成功会同步置 Canceled 并发事件，随后的 WS CANCELED 回声会命中
+                //   早退。重复回报由 entry.State 去重，不产生第二条 Amend。
+                // 归属不可信只影响下面的成交上报（return），不影响这两笔。
+                var ledger = Ledger;
+                var status = ConvertOrderStatus(data.OrderStatus, out var message);
+                if (entry != null)
+                {
+                    RecordAckOrAlarm(ledger, entry.ClientOrderId, data.OrderId, entry.LeanOrderId, nameof(OnFillOrder), entry);
+                    if (status.IsClosed())
+                    {
+                        RecordClosedOrAlarm(ledger, entry.ClientOrderId, entry.LeanOrderId, nameof(OnFillOrder), entry);
+                    }
+                }
+
                 if (order == null)
                 {
                     ReportUnresolvedReport(data.ClientOrderId, data.OrderId, data.AlgoOrderId, entry, nameof(OnFillOrder));
                     return;
-                }
-
-                // 入站回报证明这单已经到了交易所（携带交易所订单号 data.OrderId），但账本里的
-                // 意图仍是 Intent——PlaceOrder 的 REST ack 大概率因超时/网络错丢了。回报本身
-                // 就是"其实到了"的证据，必须在这里补记，否则这条记录永远停在 Intent，每次
-                // 启动都触发洗不掉的告警。已经是 Acked 的条目不重复调用（RecordAckOrAlarm 内部
-                // 用传入的 entry 判断）。
-                var ledger = Ledger;
-                RecordAckOrAlarm(ledger, entry?.ClientOrderId, data.OrderId, order.Id, nameof(OnFillOrder), entry);
-
-                var status = ConvertOrderStatus(data.OrderStatus, out var message);
-
-                // 走到终态（成交完毕/撤销/拒绝）就补写终态——没有它 Compact 对正常订单永远
-                // 无货可清，账本只增不减。必须在下面的"重复撤单"早退之前写：REST CancelOrder
-                // 成功会立刻同步地把 order.Status 置为 Canceled 并发出 OnOrderEvent，随后到达
-                // 的这条 WS CANCELED 回报会命中那条早退——算法自己撤的单（限价单最常见的结局）
-                // 若把写账本也放在早退之后，就永远走不到，账本条目永远停在 Acked。
-                // RecordClosedOrAlarm 内部用 entry.State 去重，交易所对同一次撤单发送的重复
-                // WS 回报不会重复写。
-                if (entry != null && status.IsClosed())
-                {
-                    RecordClosedOrAlarm(ledger, entry.ClientOrderId, entry.LeanOrderId, nameof(OnFillOrder), entry);
                 }
 
                 // CancelOrder (REST) fires OnOrderEvent(Canceled) immediately on success.

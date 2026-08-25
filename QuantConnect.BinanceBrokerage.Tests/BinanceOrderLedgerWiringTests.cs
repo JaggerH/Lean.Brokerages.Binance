@@ -996,6 +996,116 @@ namespace QuantConnect.Brokerages.Binance.Tests
         }
 
         /// <summary>
+        /// 闭账凭回报，归属凭 RunId，两者解耦（spec:
+        /// Lean docs/superpowers/specs/2026-08-26-ledger-close-on-late-terminal-report.md）。
+        /// 上一轮的单在停机期间于场所完结，本轮收到迟到的终态回报：RunId 守卫拒绝归属、legacy
+        /// broker-id 回落也解析不出订单——改动前这条路连 RecordAck 都不写就 return，条目永久
+        /// 卡在原状态。"这单已在场所终结"写在回报里，按 clOrdId 闭账与归属无关，必须照写。
+        /// </summary>
+        [Test]
+        public void OnFillOrder_EntryFromPreviousRun_TerminalReport_StillRecordsClosed()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger { RunId = "run-B" };
+            ledger.Seed(new LedgerEntry
+            {
+                ClientOrderId = "kStaleFill",
+                LeanOrderId = 7,
+                RunId = "run-A",              // written by the PREVIOUS run
+                Venue = Market.Binance,
+                State = LedgerEntryState.Acked,
+                ExchangeOrderId = "ex-stale-fill"
+            });
+
+            var orderProcessor = new Mock<IOrderProcessor>();
+            orderProcessor.Setup(x => x.GetOrdersByBrokerageId(It.IsAny<string>())).Returns(new List<Order>());
+            var transactions = NewTransactions(orderProcessor.Object);
+
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            algorithm.Setup(a => a.Transactions).Returns(transactions);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            OrderEvent raisedEvent = null;
+            brokerage.OrdersStatusChanged += (_, events) => raisedEvent = events.FirstOrDefault();
+
+            brokerage.OnFillOrder(BuildExecution("ex-stale-fill", "kStaleFill", "FILLED"));
+
+            Assert.AreEqual(new[] { "kStaleFill" }, ledger.RecordClosedCalls,
+                "a terminal report proves the order finished at the venue — the close is keyed on " +
+                "clOrdId and must not depend on resolving a local order");
+            Assert.IsNull(raisedEvent,
+                "closing the ledger must not re-enable attribution — no fill event without a resolved order");
+        }
+
+        /// <summary>
+        /// 同一条路的放大形态：条目还停在 Intent（发单 ack 当时丢了）。迟到的终态回报必须
+        /// 一路写到 Closed——只推到 Acked 比留在 Intent 更糟，Acked 没有任何机制看着。
+        /// </summary>
+        [Test]
+        public void OnFillOrder_EntryFromPreviousRunStillIntent_TerminalReport_AcksThenCloses()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger { RunId = "run-B" };
+            ledger.Seed(new LedgerEntry
+            {
+                ClientOrderId = "kStaleIntentFill",
+                LeanOrderId = 3,
+                RunId = "run-A",
+                Venue = Market.Binance,
+                State = LedgerEntryState.Intent
+            });
+
+            var orderProcessor = new Mock<IOrderProcessor>();
+            orderProcessor.Setup(x => x.GetOrdersByBrokerageId(It.IsAny<string>())).Returns(new List<Order>());
+            var transactions = NewTransactions(orderProcessor.Object);
+
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            algorithm.Setup(a => a.Transactions).Returns(transactions);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            brokerage.OnFillOrder(BuildExecution("ex-stale-if", "kStaleIntentFill", "FILLED"));
+
+            Assert.AreEqual(new[] { ("kStaleIntentFill", "ex-stale-if") }, ledger.RecordAckCalls.ToArray(),
+                "the report proves the order reached the venue — backfill the ack even without a resolved order");
+            Assert.AreEqual(new[] { "kStaleIntentFill" }, ledger.RecordClosedCalls,
+                "and it proves the order FINISHED there — the close must follow");
+        }
+
+        /// <summary>反向锁：非终态的迟到回报（单子还活着）绝不能闭账。</summary>
+        [Test]
+        public void OnFillOrder_EntryFromPreviousRun_NonTerminalReport_DoesNotClose()
+        {
+            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var ledger = new FakeOrderLedger { RunId = "run-B" };
+            ledger.Seed(new LedgerEntry
+            {
+                ClientOrderId = "kStaleLive",
+                LeanOrderId = 4,
+                RunId = "run-A",
+                Venue = Market.Binance,
+                State = LedgerEntryState.Acked,
+                ExchangeOrderId = "ex-stale-live"
+            });
+
+            var orderProcessor = new Mock<IOrderProcessor>();
+            orderProcessor.Setup(x => x.GetOrdersByBrokerageId(It.IsAny<string>())).Returns(new List<Order>());
+            var transactions = NewTransactions(orderProcessor.Object);
+
+            var algorithm = new Mock<AIAlgorithm>();
+            algorithm.Setup(a => a.OrderLedger).Returns(ledger);
+            algorithm.Setup(a => a.Transactions).Returns(transactions);
+            SetAlgorithm(brokerage, algorithm.Object);
+
+            brokerage.OnFillOrder(BuildExecution("ex-stale-live", "kStaleLive", "PARTIALLY_FILLED"));
+
+            Assert.IsEmpty(ledger.RecordClosedCalls,
+                "PARTIALLY_FILLED means the order is still live at the venue — closing would let Compact " +
+                "erase an entry whose order can still fill");
+        }
+
+        /// <summary>
         /// End-to-end for the STP terminal state: an order the exchange expired due to self-trade
         /// prevention must close its ledger entry just like an ordinary cancel does. Both halves of
         /// the mapping have to be right for this to pass — the execution type (TRADE_PREVENTION →
