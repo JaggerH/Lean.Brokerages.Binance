@@ -337,7 +337,18 @@ namespace QuantConnect.Brokerages.Binance
                 if (order == null)
                 {
                     ReportUnresolvedReport(data.ClientOrderId, data.OrderId, data.AlgoOrderId, entry, nameof(OnFillOrder));
-                    return;
+
+                    // A TRADE whose NEW never reached us — an ADL, or a reconnect in the middle of
+                    // a liquidation. OnNewBrokerageOrder covers the ordinary case; without this
+                    // fallback the remainder are dropped and the engine account silently falls
+                    // behind the venue from this fill on.
+                    // spec: Lean docs/superpowers/specs/2026-08-26-unowned-fill-handling.md
+                    order = TryAdoptExternalOrder(data);
+                    if (order == null)
+                    {
+                        return;
+                    }
+                    entry = null; // an adopted order has no ledger entry of ours to back-fill
                 }
 
                 // CancelOrder (REST) fires OnOrderEvent(Canceled) immediately on success.
@@ -601,6 +612,60 @@ namespace QuantConnect.Brokerages.Binance
                     "OrderLedgerConvergence left it open. (Reported once per client order id per run.)"));
             }
             return false;
+        }
+
+        /// <summary>
+        /// Adopts a venue-initiated order whose NEW event this run never saw, so its fills reach
+        /// the engine account. Spec: Lean docs/superpowers/specs/2026-08-26-unowned-fill-handling.md.
+        /// </summary>
+        /// <remarks>
+        /// ONLY FOR REPORTS THAT ARE NOT OURS. A clOrdId carrying our key shape with no ledger
+        /// record is the loudest alarm this system has - a lost ledger write, or a second writer on
+        /// the same account. Adopting one would paper over it by inventing a fresh order, so the
+        /// key-shape guard here is a safety rule, not an optimisation.
+        ///
+        /// ADOPT ONCE. A liquidation fills in several reports; the first adopts and the engine
+        /// registers the venue order id as BrokerId, so every later report resolves through
+        /// <c>GetOrdersByBrokerageId</c> in <see cref="GetLeanOrder(string, string, Symbol, out LedgerEntry)"/>.
+        /// The check is repeated here because this method also runs for the FIRST report of an
+        /// order whose NEW was seen but whose adoption the engine refused.
+        /// </remarks>
+        private Orders.Order TryAdoptExternalOrder(Execution data)
+        {
+            if (data == null || string.IsNullOrEmpty(data.OrderId) || OrderKeyGenerator.IsOurs(data.ClientOrderId))
+            {
+                return null;
+            }
+
+            try
+            {
+                var existing = _algorithm?.Transactions?.GetOrdersByBrokerageId(data.OrderId);
+                if (existing != null)
+                {
+                    foreach (var candidate in existing)
+                    {
+                        return candidate;
+                    }
+                }
+
+                if (!TryCreateLeanOrder(data.MapExecutionToOpenOrder(), out var adopted))
+                {
+                    Log.Error($"BinanceBrokerage.TryAdoptExternalOrder(): could not build a Lean order for " +
+                              $"venue order {data.OrderId} (type '{data.OrderType}'); its fills stay unbooked.");
+                    return null;
+                }
+
+                OnNewBrokerageOrderNotification(new NewBrokerageOrderNotificationEventArgs(adopted));
+
+                // The engine assigns a positive id only when it accepted the adoption.
+                return adopted.Id != 0 ? adopted : null;
+            }
+            catch (Exception e)
+            {
+                Log.Error($"BinanceBrokerage.TryAdoptExternalOrder(): venue order {data.OrderId} " +
+                          $"could not be adopted: {e.Message}");
+                return null;
+            }
         }
 
         /// <summary>
