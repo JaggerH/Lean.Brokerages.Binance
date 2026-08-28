@@ -193,10 +193,13 @@ namespace QuantConnect.Brokerages.Binance
         /// A missing stamp is the loud outcome: the adjudicator reads it as "没验到".
         ///
         /// A malformed entry that throws part-way through the writes cannot un-write what already
-        /// landed, so what is guaranteed there is narrower and is the part that matters: no stamp,
-        /// and <c>_lastSwept*</c> untouched, so the next clean sweep still knows every entry the
-        /// last complete one reported and can zero whatever has since dropped out. Numbers written
-        /// by a sweep that never stamped are never vouched for by anyone.
+        /// landed: those numbers stay in the data plane. What is guaranteed instead is that nothing
+        /// vouches for them and nothing loses track of them — no stamp is placed, and every entry
+        /// this attempt did write is folded into <c>_lastSwept*</c> alongside what the last complete
+        /// sweep reported. That union is the whole point: an entry written only by a failed attempt
+        /// is not in the previous list, so without it the next clean sweep would not know to zero it,
+        /// yet that sweep's stamp says "everything I did not report is flat" — leaving a stale
+        /// number the reconciler would read as a live position.
         ///
         /// The timer thread and the engine's setup thread can both arrive here; a sweep already in
         /// flight makes the second caller return rather than queue, since a queued sweep would only
@@ -241,19 +244,22 @@ namespace QuantConnect.Brokerages.Binance
                     return;
                 }
 
+                // Declared outside the try so a throw part-way through still hands back what was
+                // written: those entries have to be remembered, or nothing will ever zero them.
+                var seenCurrencies = new HashSet<string>(StringComparer.Ordinal);
+                var seenPositions = new HashSet<Symbol>();
+
                 try
                 {
                     var now = DateTime.UtcNow;
                     var plane = BrokerageDataService.Instance;
 
-                    var seenCurrencies = new HashSet<string>(StringComparer.Ordinal);
                     foreach (var entry in entries)
                     {
                         plane.UpdateCurrencyBalance(MarketName, entry.Asset, ToCurrencyBalance(entry, now));
                         seenCurrencies.Add(entry.Asset);
                     }
 
-                    var seenPositions = new HashSet<Symbol>();
                     foreach (var holding in positions)
                     {
                         plane.UpdateSecurityPosition(holding.Symbol, new BrokerageDataService.SecurityPositionData
@@ -296,6 +302,13 @@ namespace QuantConnect.Brokerages.Binance
                 }
                 catch (Exception exception)
                 {
+                    // Union, not replace: what this attempt wrote before it threw is now in the data
+                    // plane and would otherwise be tracked by nobody, while what the last complete
+                    // sweep reported is still owed a zero-out too. The next clean sweep zeroes
+                    // whatever it does not see out of both.
+                    _lastSweptCurrencies.UnionWith(seenCurrencies);
+                    _lastSweptPositions.UnionWith(seenPositions);
+
                     Log.Error($"BinanceBrokerage.SweepAccount(): {MarketName} conversion/write failed, " +
                         $"{PositionsSnapshotChannel}/{AccountPollChannel} not stamped: {exception.Message}");
                 }

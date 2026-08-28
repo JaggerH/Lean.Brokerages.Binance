@@ -239,14 +239,18 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
         /// <summary>
         /// A bad entry throws inside the write loop, after some writes have already landed. Those
-        /// cannot be un-written, so what has to hold is the narrower part: no stamp, and the memory
-        /// of the last complete sweep intact, so the next clean one still knows what to zero out.
+        /// cannot be un-written, so what has to hold is: no stamp, and **every** entry now sitting in
+        /// the data plane still tracked for zero-out — both the ones the last complete sweep reported
+        /// and the ones this failed attempt wrote before it threw. Miss the second group and they
+        /// become ghosts: no later sweep zeroes them, while that sweep's stamp tells the reconciler
+        /// everything unreported is flat — so a stale number reads as a live position.
         /// </summary>
         [Test]
-        public void FailedConversionStampsNothingAndKeepsTheLastCompleteSweepsMemory()
+        public void FailedConversionStampsNothingAndKeepsEveryWrittenEntryTracked()
         {
             var brokerage = TradingInstance();
-            var symbol = Symbol.Create("BTCUSDT", SecurityType.CryptoFuture, Market.Binance);
+            var btcusdt = Symbol.Create("BTCUSDT", SecurityType.CryptoFuture, Market.Binance);
+            var ethusdt = Symbol.Create("ETHUSDT", SecurityType.CryptoFuture, Market.Binance);
 
             brokerage.SweepAccount(
                 () => new Messages.BalanceEntry[] { Spot("BTC", 1m, 0m) },
@@ -255,10 +259,11 @@ namespace QuantConnect.Brokerages.Binance.Tests
             Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out var snapshotAt));
             Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "account-poll", out var pollAt));
 
-            // A holding whose symbol never mapped: the data plane's dictionary rejects the null key.
+            // ETH and ETHUSDT land first — neither was in the previous sweep — and then a holding
+            // whose symbol never mapped throws: the data plane's dictionary rejects the null key.
             Assert.DoesNotThrow(() => brokerage.SweepAccount(
-                NoBalances,
-                () => new List<Holding> { new Holding { Symbol = null, Quantity = 1m } }),
+                () => new Messages.BalanceEntry[] { Spot("ETH", 7m, 0m) },
+                () => new List<Holding> { Perp("ETHUSDT", 2m, 3000m), new Holding { Symbol = null, Quantity = 1m } }),
                 "一条坏数据不能把 60s 定时器的回调打断——那会让整个探针从此哑掉");
 
             Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out var snapshotNow));
@@ -266,13 +271,40 @@ namespace QuantConnect.Brokerages.Binance.Tests
             Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "account-poll", out var pollNow));
             Assert.AreEqual(pollAt, pollNow, "写到一半炸了不许盖 account-poll");
 
-            // _lastSwept* must have survived: the next clean sweep still has to zero out BTC 与 BTCUSDT。
+            // 这一轮什么都没报：上一轮完整扫描的 BTC/BTCUSDT，以及失败那轮写进去的 ETH/ETHUSDT，都得被写零。
             brokerage.SweepAccount(NoBalances, NoHoldings);
 
             Assert.IsTrue(BrokerageDataService.Instance.TryGetCurrencyBalance(Market.Binance, "BTC", out var btc));
             Assert.AreEqual(0m, btc.Equity, "上一轮完整扫描的名单不能被失败的那轮清掉，否则平掉的仓再没人写零");
-            Assert.IsTrue(BrokerageDataService.Instance.TryGetSecurityPosition(symbol, out var position));
-            Assert.AreEqual(0m, position.Quantity);
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetSecurityPosition(btcusdt, out var btcPosition));
+            Assert.AreEqual(0m, btcPosition.Quantity);
+
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetCurrencyBalance(Market.Binance, "ETH", out var eth));
+            Assert.AreEqual(0m, eth.Equity,
+                "失败那轮写进去的条目也必须被记住——不然它没人写零，而这一轮的戳又在替它作保「名单外的都是平的」");
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetSecurityPosition(ethusdt, out var ethPosition));
+            Assert.AreEqual(0m, ethPosition.Quantity,
+                "同上：一条只被失败的扫描写过的持仓，会以旧数一直挂在数据面里被读成活仓");
+        }
+
+        /// <summary>
+        /// The field this reads has to be the one the venue actually sends. <c>FutureBalance</c>
+        /// inherits <c>Free</c>/<c>Locked</c> from <see cref="Messages.BalanceEntry"/>, but the
+        /// <c>/fapi/v2/account</c> <c>assets</c> payload carries neither — reading them yields a
+        /// hard zero that looks exactly like a real zero balance. Pinned against a real fragment.
+        /// </summary>
+        [Test]
+        public void FutureBalanceReadsAvailableBalanceFromThePayload()
+        {
+            var balance = JsonConvert.DeserializeObject<Messages.FutureBalance>(
+                "{\"asset\":\"USDT\",\"walletBalance\":\"100.5\",\"availableBalance\":\"80.25\",\"unrealizedProfit\":\"0\"}");
+
+            Assert.AreEqual("USDT", balance.Asset);
+            Assert.AreEqual(100.5m, balance.WalletBalance);
+            Assert.AreEqual(80.25m, balance.AvailableBalance);
+            Assert.AreEqual(0m, balance.Free,
+                "payload 里没有 free——继承来的这个字段永远是 0，拿它当可用额就是个恒零的假数");
+            Assert.AreEqual(0m, balance.Locked);
         }
 
         /// <summary>
