@@ -78,7 +78,7 @@ namespace QuantConnect.Brokerages.Binance
                 }
 
                 // Event-driven, so the adjudicator treats it as informational (no silence threshold).
-                BrokerageDataService.Instance.RecordChannelHeartbeat(Market.Binance, "user-data");
+                BrokerageDataService.Instance.RecordChannelHeartbeat(MarketName, "user-data");
 
                 var objData = obj;
                 if (TryGetExecution(objData, out var execution, out var action))

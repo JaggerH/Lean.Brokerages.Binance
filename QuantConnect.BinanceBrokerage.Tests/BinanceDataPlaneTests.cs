@@ -82,10 +82,15 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 .GetField("_apiClientLazy", BindingFlags.Instance | BindingFlags.NonPublic)
                 .SetValue(brokerage, new Lazy<BinanceBaseRestApiClient>(() => client));
 
-        /// <summary>A trading-shaped instance: an algorithm was injected, as in the silence tests.</summary>
-        private static BinanceBrokerage TradingInstance()
+        /// <summary>
+        /// A trading-shaped instance: an algorithm was injected, as in the silence tests. Takes the
+        /// instance rather than building one so the same shape can be given to a subclass
+        /// (<see cref="BinanceUSBrokerage"/>), whose only difference here is its <c>MarketName</c>.
+        /// </summary>
+        private static BinanceBrokerage TradingInstance(BinanceBrokerage instance = null)
         {
-            var brokerage = new BinanceBrokerage { CachedOrderIDs = new ConcurrentDictionary<int, Order>() };
+            var brokerage = instance ?? new BinanceBrokerage();
+            brokerage.CachedOrderIDs = new ConcurrentDictionary<int, Order>();
 
             var securities = new SecurityManager(new TimeKeeper(DateTime.UtcNow, TimeZones.NewYork));
             var transactions = new SecurityTransactionManager(null, securities);
@@ -129,6 +134,27 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
             Assert.IsFalse(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out _),
                 "扫描失败不许盖戳——否则「没有」会被当成「平的」");
+        }
+
+        /// <summary>
+        /// The venue key is the instance's own <c>MarketName</c>, not a Binance literal.
+        /// <see cref="BinanceUSBrokerage"/> is a subclass of the class under test, so a literal
+        /// would have it stamping the <c>binance</c> venue: the adjudicator would then read a
+        /// contract missing from Binance's holdings as flat, on the strength of a sweep that only
+        /// ever asked Binance.US. A wrong stamp is worse than no stamp — no stamp fails loud.
+        /// </summary>
+        [Test]
+        public void BinanceUSHoldingsSweepStampsItsOwnVenueAndNotBinance()
+        {
+            var brokerage = TradingInstance(new BinanceUSBrokerage());
+            SetApiClient(brokerage, new StubApiClient(() => new List<Holding>()));
+
+            brokerage.GetAccountHoldings();
+
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.BinanceUS, "positions-snapshot", out _),
+                "BinanceUS 扫过了，戳就该盖在 binanceus 上");
+            Assert.IsFalse(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out _),
+                "BinanceUS 的扫描不许给 binance 盖戳——那会让裁决器凭一次没碰过 Binance 的扫描把合约判成平的");
         }
 
         [Test]
