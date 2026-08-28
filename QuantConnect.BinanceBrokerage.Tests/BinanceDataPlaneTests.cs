@@ -166,8 +166,8 @@ namespace QuantConnect.Brokerages.Binance.Tests
         private static Messages.MarginBalance Margin(string asset, decimal free, decimal locked, decimal borrowed, decimal net) =>
             new() { Asset = asset, Free = free, Locked = locked, Borrowed = borrowed, NetAsset = net };
 
-        private static Messages.FutureBalance Future(string asset, decimal free, decimal locked, decimal wallet) =>
-            new() { Asset = asset, Free = free, Locked = locked, WalletBalance = wallet };
+        private static Messages.FutureBalance Future(string asset, decimal available, decimal wallet) =>
+            new() { Asset = asset, AvailableBalance = available, WalletBalance = wallet };
 
         private static Holding Perp(string ticker, decimal qty, decimal avg) => new()
         {
@@ -191,7 +191,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
             var brokerage = TradingInstance();
 
             brokerage.SweepAccount(
-                () => new Messages.BalanceEntry[] { Spot("BTC", 1m, 0.5m), Margin("ETH", 2m, 0m, 3m, -1m), Future("USDT", 100m, 0m, 100m) },
+                () => new Messages.BalanceEntry[] { Spot("BTC", 1m, 0.5m), Margin("ETH", 2m, 0m, 3m, -1m), Future("USDT", 80m, 100m) },
                 NoHoldings);
 
             var plane = BrokerageDataService.Instance;
@@ -210,6 +210,11 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
             Assert.IsTrue(plane.TryGetCurrencyBalance(Market.Binance, "USDT", out var usdt));
             Assert.AreEqual(100m, usdt.Equity, "U 本位钱包的净值在 WalletBalance");
+            Assert.AreEqual(80m, usdt.AvailableBalance, "U 本位的可用额在 availableBalance，不是 WalletBalance");
+            Assert.AreEqual(0m, usdt.FrozenBalance,
+                "/fapi/v2/account 的 assets 不报冻结额——不编数。拿 WalletBalance - AvailableBalance 去凑，" +
+                "会把未实现盈亏和逐仓占用一起算成「冻结」");
+            Assert.AreEqual(0m, usdt.Borrowed);
 
             Assert.IsTrue(plane.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out _));
             Assert.IsTrue(plane.TryGetChannelHeartbeat(Market.Binance, "account-poll", out _));
@@ -226,6 +231,77 @@ namespace QuantConnect.Brokerages.Binance.Tests
             Assert.IsTrue(BrokerageDataService.Instance.TryGetSecurityPosition(symbol, out var position));
             Assert.AreEqual(0.5m, position.Quantity);
             Assert.AreEqual(60000m, position.AveragePrice);
+            Assert.AreEqual(BrokerageDataService.PositionChangeReason.Snapshot, position.ChangeReason,
+                "一轮全量扫描是基线，不是某一次变化——记成 Unknown 会让读者以为这条来路不明");
+            Assert.Less((DateTime.UtcNow - position.VenueTimeUtc).TotalSeconds, 5);
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out _));
+        }
+
+        /// <summary>
+        /// A bad entry throws inside the write loop, after some writes have already landed. Those
+        /// cannot be un-written, so what has to hold is the narrower part: no stamp, and the memory
+        /// of the last complete sweep intact, so the next clean one still knows what to zero out.
+        /// </summary>
+        [Test]
+        public void FailedConversionStampsNothingAndKeepsTheLastCompleteSweepsMemory()
+        {
+            var brokerage = TradingInstance();
+            var symbol = Symbol.Create("BTCUSDT", SecurityType.CryptoFuture, Market.Binance);
+
+            brokerage.SweepAccount(
+                () => new Messages.BalanceEntry[] { Spot("BTC", 1m, 0m) },
+                () => new List<Holding> { Perp("BTCUSDT", 0.5m, 60000m) });
+
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out var snapshotAt));
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "account-poll", out var pollAt));
+
+            // A holding whose symbol never mapped: the data plane's dictionary rejects the null key.
+            Assert.DoesNotThrow(() => brokerage.SweepAccount(
+                NoBalances,
+                () => new List<Holding> { new Holding { Symbol = null, Quantity = 1m } }),
+                "一条坏数据不能把 60s 定时器的回调打断——那会让整个探针从此哑掉");
+
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out var snapshotNow));
+            Assert.AreEqual(snapshotAt, snapshotNow, "写到一半炸了不许盖 positions-snapshot");
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "account-poll", out var pollNow));
+            Assert.AreEqual(pollAt, pollNow, "写到一半炸了不许盖 account-poll");
+
+            // _lastSwept* must have survived: the next clean sweep still has to zero out BTC 与 BTCUSDT。
+            brokerage.SweepAccount(NoBalances, NoHoldings);
+
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetCurrencyBalance(Market.Binance, "BTC", out var btc));
+            Assert.AreEqual(0m, btc.Equity, "上一轮完整扫描的名单不能被失败的那轮清掉，否则平掉的仓再没人写零");
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetSecurityPosition(symbol, out var position));
+            Assert.AreEqual(0m, position.Quantity);
+        }
+
+        /// <summary>
+        /// The 60s timer thread and the engine's setup thread both call this. The second one in must
+        /// return rather than write a second, interleaved set of numbers over the first one's.
+        /// </summary>
+        [Test]
+        public void SweepAlreadyInProgressIsSkipped()
+        {
+            var brokerage = TradingInstance();
+            var innerRan = false;
+
+            brokerage.SweepAccount(
+                () =>
+                {
+                    // Re-entering from inside the first sweep is the same shape as a second thread
+                    // arriving mid-sweep, minus the timing race.
+                    brokerage.SweepAccount(
+                        () => { innerRan = true; return new Messages.BalanceEntry[] { Spot("ETH", 9m, 0m) }; },
+                        NoHoldings);
+                    return new Messages.BalanceEntry[] { Spot("BTC", 1m, 0m) };
+                },
+                NoHoldings);
+
+            Assert.IsFalse(innerRan, "已经有一轮在跑，第二个调用者要直接返回，不许再查一遍账户");
+            Assert.IsFalse(BrokerageDataService.Instance.TryGetCurrencyBalance(Market.Binance, "ETH", out _),
+                "被跳过的那轮不许写任何数");
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetCurrencyBalance(Market.Binance, "BTC", out _),
+                "外层那轮照常跑完");
         }
 
         /// <summary>

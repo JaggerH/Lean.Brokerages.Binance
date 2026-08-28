@@ -174,8 +174,11 @@ namespace QuantConnect.Brokerages.Binance
         /// What the previous successful sweep reported. The REST replies carry only non-zero
         /// entries, so an entry that disappears means "closed", not "unchanged" — without this the
         /// data plane would keep serving the last non-zero number for a position that is now flat.
+        /// Ordinal, to match the data plane's own currency key: a case-insensitive set here would
+        /// treat "usdt" and "USDT" as the same entry while the plane files them separately, and the
+        /// one that never got zeroed would sit there stale.
         /// </summary>
-        private HashSet<string> _lastSweptCurrencies = new(StringComparer.OrdinalIgnoreCase);
+        private HashSet<string> _lastSweptCurrencies = new(StringComparer.Ordinal);
         private HashSet<Symbol> _lastSweptPositions = new();
 
         /// <summary>
@@ -189,6 +192,12 @@ namespace QuantConnect.Brokerages.Binance
         /// stamping on a partial write would have the adjudicator vouch for numbers nobody read.
         /// A missing stamp is the loud outcome: the adjudicator reads it as "没验到".
         ///
+        /// A malformed entry that throws part-way through the writes cannot un-write what already
+        /// landed, so what is guaranteed there is narrower and is the part that matters: no stamp,
+        /// and <c>_lastSwept*</c> untouched, so the next clean sweep still knows every entry the
+        /// last complete one reported and can zero whatever has since dropped out. Numbers written
+        /// by a sweep that never stamped are never vouched for by anyone.
+        ///
         /// The timer thread and the engine's setup thread can both arrive here; a sweep already in
         /// flight makes the second caller return rather than queue, since a queued sweep would only
         /// re-read the same account a moment later.
@@ -199,6 +208,7 @@ namespace QuantConnect.Brokerages.Binance
             {
                 if (_sweepInProgress)
                 {
+                    Log.Trace($"BinanceBrokerage.SweepAccount(): {MarketName} sweep already in progress, skipping this one");
                     return;
                 }
                 _sweepInProgress = true;
@@ -231,56 +241,64 @@ namespace QuantConnect.Brokerages.Binance
                     return;
                 }
 
-                var now = DateTime.UtcNow;
-                var plane = BrokerageDataService.Instance;
-
-                var seenCurrencies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var entry in entries)
+                try
                 {
-                    plane.UpdateCurrencyBalance(MarketName, entry.Asset, ToCurrencyBalance(entry, now));
-                    seenCurrencies.Add(entry.Asset);
-                }
+                    var now = DateTime.UtcNow;
+                    var plane = BrokerageDataService.Instance;
 
-                var seenPositions = new HashSet<Symbol>();
-                foreach (var holding in positions)
-                {
-                    plane.UpdateSecurityPosition(holding.Symbol, new BrokerageDataService.SecurityPositionData
+                    var seenCurrencies = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var entry in entries)
                     {
-                        Quantity = holding.Quantity,
-                        AveragePrice = holding.AveragePrice,
-                        ChangeReason = BrokerageDataService.PositionChangeReason.Snapshot,
-                        VenueTimeUtc = now
-                    });
-                    seenPositions.Add(holding.Symbol);
-                }
-
-                foreach (var gone in _lastSweptCurrencies)
-                {
-                    if (seenCurrencies.Contains(gone))
-                    {
-                        continue;
+                        plane.UpdateCurrencyBalance(MarketName, entry.Asset, ToCurrencyBalance(entry, now));
+                        seenCurrencies.Add(entry.Asset);
                     }
-                    plane.UpdateCurrencyBalance(MarketName, gone, new BrokerageDataService.CurrencyBalance { UpdatedAt = now });
-                }
 
-                foreach (var gone in _lastSweptPositions)
-                {
-                    if (seenPositions.Contains(gone))
+                    var seenPositions = new HashSet<Symbol>();
+                    foreach (var holding in positions)
                     {
-                        continue;
+                        plane.UpdateSecurityPosition(holding.Symbol, new BrokerageDataService.SecurityPositionData
+                        {
+                            Quantity = holding.Quantity,
+                            AveragePrice = holding.AveragePrice,
+                            ChangeReason = BrokerageDataService.PositionChangeReason.Snapshot,
+                            VenueTimeUtc = now
+                        });
+                        seenPositions.Add(holding.Symbol);
                     }
-                    plane.UpdateSecurityPosition(gone, new BrokerageDataService.SecurityPositionData
+
+                    foreach (var gone in _lastSweptCurrencies)
                     {
-                        ChangeReason = BrokerageDataService.PositionChangeReason.Snapshot,
-                        VenueTimeUtc = now
-                    });
+                        if (seenCurrencies.Contains(gone))
+                        {
+                            continue;
+                        }
+                        plane.UpdateCurrencyBalance(MarketName, gone, new BrokerageDataService.CurrencyBalance { UpdatedAt = now });
+                    }
+
+                    foreach (var gone in _lastSweptPositions)
+                    {
+                        if (seenPositions.Contains(gone))
+                        {
+                            continue;
+                        }
+                        plane.UpdateSecurityPosition(gone, new BrokerageDataService.SecurityPositionData
+                        {
+                            ChangeReason = BrokerageDataService.PositionChangeReason.Snapshot,
+                            VenueTimeUtc = now
+                        });
+                    }
+
+                    _lastSweptCurrencies = seenCurrencies;
+                    _lastSweptPositions = seenPositions;
+
+                    plane.RecordChannelHeartbeat(MarketName, PositionsSnapshotChannel);
+                    plane.RecordChannelHeartbeat(MarketName, AccountPollChannel);
                 }
-
-                _lastSweptCurrencies = seenCurrencies;
-                _lastSweptPositions = seenPositions;
-
-                plane.RecordChannelHeartbeat(MarketName, PositionsSnapshotChannel);
-                plane.RecordChannelHeartbeat(MarketName, AccountPollChannel);
+                catch (Exception exception)
+                {
+                    Log.Error($"BinanceBrokerage.SweepAccount(): {MarketName} conversion/write failed, " +
+                        $"{PositionsSnapshotChannel}/{AccountPollChannel} not stamped: {exception.Message}");
+                }
             }
             finally
             {
@@ -310,8 +328,10 @@ namespace QuantConnect.Brokerages.Binance
             },
             Messages.FutureBalance future => new BrokerageDataService.CurrencyBalance
             {
-                AvailableBalance = future.Free,
-                FrozenBalance = future.Locked,
+                AvailableBalance = future.AvailableBalance,
+                // 交易所不报冻结额,不编数: /fapi/v2/account 的 assets 条目没有 free/locked 这对字段,
+                // 所以 FrozenBalance 留默认零。用 WalletBalance - AvailableBalance 去凑会把未实现盈亏
+                // 和逐仓占用一起算成"冻结",那是编出来的数。
                 Equity = future.WalletBalance,
                 UpdatedAt = now
             },

@@ -13,6 +13,8 @@
  * limitations under the License.
 */
 
+using Newtonsoft.Json;
+
 namespace QuantConnect.Brokerages.Binance.Messages
 {
 #pragma warning disable 1591
@@ -36,9 +38,19 @@ namespace QuantConnect.Brokerages.Binance.Messages
         public override decimal Amount => NetAsset;
     }
 
+    /// <remarks>
+    /// Deserialized from the <c>assets</c> array of <c>/fapi/v2/account</c> (and the coin-margined
+    /// <c>/dapi</c> equivalent, which uses the same shape). That payload carries no <c>free</c> /
+    /// <c>locked</c> pair, so the inherited <see cref="BalanceEntry.Free"/> and
+    /// <see cref="BalanceEntry.Locked"/> stay at zero here and mean "not reported", not "zero".
+    /// </remarks>
     public class FutureBalance : BalanceEntry
     {
         public decimal WalletBalance { get; set; }
+
+        [JsonProperty("availableBalance")]
+        public decimal AvailableBalance { get; set; }
+
         public override decimal Amount => WalletBalance;
     }
 #pragma warning restore 1591
