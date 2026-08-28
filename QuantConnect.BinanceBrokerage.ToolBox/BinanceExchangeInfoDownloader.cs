@@ -107,7 +107,31 @@ namespace QuantConnect.Brokerages.Binance.ToolBox
                             contractSize = symbol.ContractSize;
                         }
 
-                        yield return $"{Market.ToLowerInvariant()},{symbol.Name.RemoveFromEnd("_PERP")},cryptofuture,{symbol.Name},{symbol.QuoteAsset},{contractSize},{priceFilter},{stepSize},{symbol.Name}";
+                        // FORK: emit minimum_order_size for futures too. It was simply missing -
+                        // every USD-M contract carries MIN_NOTIONAL (measured 2026-08-28: 882/882),
+                        // yet the row stopped at market_ticker, so BinanceBrokerageModel read a null
+                        // minimum and reported "no floor": any dust order passed the pre-order
+                        // self-check and got rejected by the venue.
+                        //
+                        // Two differences from the spot branch above, both load-bearing:
+                        //   1. the futures filter names the value "notional"; spot names it
+                        //      "minNotional" - same filterType, different field.
+                        //   2. COIN-M (dapi) carries NO MIN_NOTIONAL filter at all (measured: 30/30
+                        //      contracts), so this must not use First(). Absent -> empty column,
+                        //      which the model reads as "unknown", not as "zero".
+                        var futuresNotional = symbol.Filters
+                            .FirstOrDefault(f => f.GetValue("filterType").ToString() == "MIN_NOTIONAL" || f.GetValue("filterType").ToString() == "NOTIONAL");
+                        var futuresMinOrderSize = string.Empty;
+                        if (futuresNotional != null)
+                        {
+                            var notionalValue = futuresNotional.GetValue("notional") ?? futuresNotional.GetValue("minNotional");
+                            if (notionalValue != null)
+                            {
+                                futuresMinOrderSize = notionalValue.ToObject<decimal>().NormalizeToStr();
+                            }
+                        }
+
+                        yield return $"{Market.ToLowerInvariant()},{symbol.Name.RemoveFromEnd("_PERP")},cryptofuture,{symbol.Name},{symbol.QuoteAsset},{contractSize},{priceFilter},{stepSize},{symbol.Name},{futuresMinOrderSize}";
                     }
                 }
             }
