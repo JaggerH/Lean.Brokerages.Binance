@@ -288,6 +288,44 @@ namespace QuantConnect.Brokerages.Binance.Tests
         }
 
         /// <summary>
+        /// The sweep hands its holdings list back so <c>GetAccountHoldings()</c> can answer from it
+        /// rather than asking the venue again: for the futures clients both reads come off the same
+        /// <c>/account</c> endpoint, and two reads a moment apart can disagree — leaving the engine
+        /// seeded from one list while the data plane holds the other. On a skipped or failed sweep it
+        /// returns null, which is the caller's signal that it has to ask for itself; returning an
+        /// empty list there would say "the account is flat" on the strength of a read that failed.
+        /// </summary>
+        [Test]
+        public void SweepReturnsWhatItReadAndNullWhenItDidNot()
+        {
+            var brokerage = TradingInstance();
+            var read = new List<Holding> { Perp("BTCUSDT", 0.5m, 60000m) };
+
+            Assert.AreSame(read, brokerage.SweepAccount(NoBalances, () => read),
+                "扫描已经把持仓读回来了，调用方不该再去问一遍——同一个 /account 端点问两次，两次可能不一样");
+
+            Assert.IsNull(brokerage.SweepAccount(() => throw new Exception("REST down"), () => read),
+                "余额查询失败的那轮什么都没读到，返回空表等于替一个失败的读回答「账户是平的」");
+            Assert.IsNull(brokerage.SweepAccount(NoBalances, () => throw new Exception("REST down")));
+            Assert.IsNull(brokerage.SweepAccount(
+                NoBalances,
+                () => new List<Holding> { new Holding { Symbol = null, Quantity = 1m } }),
+                "写到一半炸了的那轮同样不能拿来当答案");
+
+            List<Holding> innerResult = null;
+            var ran = false;
+            brokerage.SweepAccount(
+                () =>
+                {
+                    innerResult = brokerage.SweepAccount(NoBalances, () => { ran = true; return read; });
+                    return NoBalances();
+                },
+                NoHoldings);
+            Assert.IsFalse(ran);
+            Assert.IsNull(innerResult, "被跳过的那轮没查过账户，它没有资格回答持仓是什么");
+        }
+
+        /// <summary>
         /// The field this reads has to be the one the venue actually sends. <c>FutureBalance</c>
         /// inherits <c>Free</c>/<c>Locked</c> from <see cref="Messages.BalanceEntry"/>, but the
         /// <c>/fapi/v2/account</c> <c>assets</c> payload carries neither — reading them yields a

@@ -205,14 +205,21 @@ namespace QuantConnect.Brokerages.Binance
         /// flight makes the second caller return rather than queue, since a queued sweep would only
         /// re-read the same account a moment later.
         /// </remarks>
-        internal void SweepAccount(Func<Messages.BalanceEntry[]> balances, Func<List<Holding>> holdings)
+        /// <returns>
+        /// The holdings this sweep read, so <see cref="GetAccountHoldings"/> can answer from them
+        /// instead of asking the venue a second time — for the futures clients both reads come off
+        /// the same <c>/account</c> endpoint, and two reads a moment apart can disagree, which would
+        /// leave the engine seeded from one list while the data plane holds the other.
+        /// <c>null</c> when this call was skipped or failed, meaning the caller has to ask itself.
+        /// </returns>
+        internal List<Holding> SweepAccount(Func<Messages.BalanceEntry[]> balances, Func<List<Holding>> holdings)
         {
             lock (_sweepLock)
             {
                 if (_sweepInProgress)
                 {
                     Log.Trace($"BinanceBrokerage.SweepAccount(): {MarketName} sweep already in progress, skipping this one");
-                    return;
+                    return null;
                 }
                 _sweepInProgress = true;
             }
@@ -230,7 +237,7 @@ namespace QuantConnect.Brokerages.Binance
                 {
                     Log.Error($"BinanceBrokerage.SweepAccount(): {MarketName} balance query failed, " +
                         $"{PositionsSnapshotChannel}/{AccountPollChannel} not stamped: {exception.Message}");
-                    return;
+                    return null;
                 }
 
                 try
@@ -241,7 +248,7 @@ namespace QuantConnect.Brokerages.Binance
                 {
                     Log.Error($"BinanceBrokerage.SweepAccount(): {MarketName} holdings query failed, " +
                         $"{PositionsSnapshotChannel}/{AccountPollChannel} not stamped: {exception.Message}");
-                    return;
+                    return null;
                 }
 
                 // Declared outside the try so a throw part-way through still hands back what was
@@ -299,6 +306,8 @@ namespace QuantConnect.Brokerages.Binance
 
                     plane.RecordChannelHeartbeat(MarketName, PositionsSnapshotChannel);
                     plane.RecordChannelHeartbeat(MarketName, AccountPollChannel);
+
+                    return positions;
                 }
                 catch (Exception exception)
                 {
@@ -311,6 +320,8 @@ namespace QuantConnect.Brokerages.Binance
 
                     Log.Error($"BinanceBrokerage.SweepAccount(): {MarketName} conversion/write failed, " +
                         $"{PositionsSnapshotChannel}/{AccountPollChannel} not stamped: {exception.Message}");
+
+                    return null;
                 }
             }
             finally
@@ -541,16 +552,18 @@ namespace QuantConnect.Brokerages.Binance
         /// <returns>The list of all account holdings</returns>
         public override List<Holding> GetAccountHoldings()
         {
-            if (!IsDataQueueHandlerOnly)
-            {
-                // The engine calls this once at setup, well before the 60s timer's first tick: without
-                // it the data plane would have no positions-snapshot stamp for the first minute of the
-                // run, and every leg at this venue would read as "没验到" during exactly the window a
-                // fresh start is most likely to be wrong.
-                SweepAccount(ApiClient.GetCashBalance, ApiClient.GetAccountHoldings);
-            }
+            // The engine calls this once at setup, well before the 60s timer's first tick: without a
+            // sweep here the data plane would have no positions-snapshot stamp for the first minute
+            // of the run, and every leg at this venue would read as "没验到" during exactly the window
+            // a fresh start is most likely to be wrong. The sweep hands back the list it read so the
+            // engine is seeded from the same numbers the data plane holds — for the futures clients
+            // both reads come off /account, and asking twice can return two different answers.
+            var holdings = IsDataQueueHandlerOnly
+                ? null
+                : SweepAccount(ApiClient.GetCashBalance, ApiClient.GetAccountHoldings);
 
-            var holdings = ApiClient.GetAccountHoldings();
+            // Null means the sweep was skipped or failed, so it read nothing to hand over.
+            holdings ??= ApiClient.GetAccountHoldings();
             if (holdings.Count > 0)
             {
                 return holdings;
