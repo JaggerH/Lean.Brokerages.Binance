@@ -21,6 +21,7 @@ using QuantConnect.Orders;
 using QuantConnect.Orders.Fees;
 using QuantConnect.Orders.Ledger;
 using QuantConnect.Securities;
+using QuantConnect.Securities.UnifiedMargin;
 using System;
 using System.Collections.Concurrent;
 using Newtonsoft.Json.Linq;
@@ -75,6 +76,9 @@ namespace QuantConnect.Brokerages.Binance
                 {
                     return;
                 }
+
+                // Event-driven, so the adjudicator treats it as informational (no silence threshold).
+                BrokerageDataService.Instance.RecordChannelHeartbeat(Market.Binance, "user-data");
 
                 var objData = obj;
                 if (TryGetExecution(objData, out var execution, out var action))

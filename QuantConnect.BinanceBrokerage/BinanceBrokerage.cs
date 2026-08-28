@@ -24,6 +24,7 @@ using QuantConnect.Orders;
 using QuantConnect.Orders.Ledger;
 using QuantConnect.Packets;
 using QuantConnect.Securities;
+using QuantConnect.Securities.UnifiedMargin;
 using QuantConnect.Util;
 using System;
 using System.Collections.Generic;
@@ -310,6 +311,10 @@ namespace QuantConnect.Brokerages.Binance
         public override List<Holding> GetAccountHoldings()
         {
             var holdings = ApiClient.GetAccountHoldings();
+            // The sweep completed (an exception above skips this line on purpose). Stamped even
+            // when empty: "I looked and there is nothing" is exactly the proof the adjudicator
+            // needs to read a missing contract as flat rather than as "the feed never mentioned it".
+            BrokerageDataService.Instance.RecordChannelHeartbeat(Market.Binance, "positions-snapshot");
             if (holdings.Count > 0)
             {
                 return holdings;
@@ -882,7 +887,13 @@ namespace QuantConnect.Brokerages.Binance
                         ListenKey = apiClient.CreateListenKey();
                         _keepAliveTimer.Elapsed += (s, e) =>
                         {
-                            apiClient.SessionKeepAlive();
+                            if (apiClient.SessionKeepAlive())
+                            {
+                                // The only periodic liveness probe this venue has: the user stream
+                                // pushes nothing while the account is quiet, so silence there is not
+                                // death. The adjudicator's threshold for this channel is 2x the timer.
+                                BrokerageDataService.Instance.RecordChannelHeartbeat(Market.Binance, "listen-key");
+                            }
                             // Use for BinanceCrossMargin because it uses the same endpoint as spot trading but still requires a listen key for user data stream
                             if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
                             {
@@ -910,6 +921,9 @@ namespace QuantConnect.Brokerages.Binance
 
             WebSocket.Open += (s, e) =>
             {
+                // The socket just opened on a fresh listen key — that is a probe result too, and it
+                // is the first one: without it the channel looks dead until the first keep-alive fires.
+                BrokerageDataService.Instance.RecordChannelHeartbeat(Market.Binance, "listen-key");
                 _keepAliveTimer.Start();
                 if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
                 {
