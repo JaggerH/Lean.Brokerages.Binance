@@ -70,12 +70,15 @@ namespace QuantConnect.Brokerages.Binance.ToolBox
                 var lotFilter = symbol.Filters
                     .First(f => f.GetValue("filterType").ToString() == "LOT_SIZE");
                 var stepSize = lotFilter.GetValue("stepSize").ToObject<decimal>().NormalizeToStr();
+                // FORK: LOT_SIZE.minQty is a second, independent floor (quantity, not notional).
+                // It goes to the 13th column minimum_order_quantity; see the futures branch.
+                var minQty = lotFilter.GetValue("minQty").ToObject<decimal>().NormalizeToStr();
 
                 var minNotional = symbol.Filters
                     .First(f => f.GetValue("filterType").ToString() == "MIN_NOTIONAL" || f.GetValue("filterType").ToString() == "NOTIONAL");
                 var minOrderSize = minNotional.GetValue("minNotional").ToObject<decimal>().NormalizeToStr();
 
-                yield return $"{Market.ToLowerInvariant()},{symbol.Name},crypto,{symbol.Name},{symbol.QuoteAsset},1,{priceFilter},{stepSize},{symbol.Name},{minOrderSize}";
+                yield return $"{Market.ToLowerInvariant()},{symbol.Name},crypto,{symbol.Name},{symbol.QuoteAsset},1,{priceFilter},{stepSize},{symbol.Name},{minOrderSize},1,1,{minQty}";
             }
 
             if(Market == QuantConnect.Market.Binance)
@@ -98,6 +101,12 @@ namespace QuantConnect.Brokerages.Binance.ToolBox
                         var lotFilter = symbol.Filters
                             .First(f => f.GetValue("filterType").ToString() == "LOT_SIZE");
                         var stepSize = lotFilter.GetValue("stepSize").ToObject<decimal>().NormalizeToStr();
+                        // FORK: LOT_SIZE.minQty. Binance enforces it alongside MIN_NOTIONAL, and the
+                        // two are NOT redundant: 717/718 USD-M contracts have minQty == stepSize (so
+                        // lot rounding happened to satisfy it), but ALLUSDT has minQty=10/stepSize=1,
+                        // and COIN-M has minQty=1 with no notional filter at all. The venue rejects on
+                        // whichever floor is stricter, so the model needs both.
+                        var minQty = lotFilter.GetValue("minQty").ToObject<decimal>().NormalizeToStr();
 
                         var contractSize = 1;
                         if (symbol.ContractSize != 0)
@@ -131,7 +140,7 @@ namespace QuantConnect.Brokerages.Binance.ToolBox
                             }
                         }
 
-                        yield return $"{Market.ToLowerInvariant()},{symbol.Name.RemoveFromEnd("_PERP")},cryptofuture,{symbol.Name},{symbol.QuoteAsset},{contractSize},{priceFilter},{stepSize},{symbol.Name},{futuresMinOrderSize}";
+                        yield return $"{Market.ToLowerInvariant()},{symbol.Name.RemoveFromEnd("_PERP")},cryptofuture,{symbol.Name},{symbol.QuoteAsset},{contractSize},{priceFilter},{stepSize},{symbol.Name},{futuresMinOrderSize},1,1,{minQty}";
                     }
                 }
             }
