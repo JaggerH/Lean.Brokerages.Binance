@@ -156,5 +156,32 @@ namespace QuantConnect.Brokerages.Binance.Tests
             Assert.IsFalse(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "user-data", out _),
                 "行情专用实例不消费用户数据流，它盖的戳只会让裁决器以为私有流还活着");
         }
+
+        [Test]
+        public void AccountProbeStampsOnlyWhenTheVenueAnswered()
+        {
+            // 60s 一次的账户探针是这个场所唯一的短周期活性证据：用户流有事才推，listenKey 续期
+            // 半小时到一天一次。回包了才盖；抛错或空回包都不盖——不盖才会被裁决器判"没验到"。
+            var brokerage = TradingInstance();
+
+            brokerage.ProbeAccount(() => throw new Exception("REST down"));
+            Assert.IsFalse(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "account-poll", out _));
+
+            brokerage.ProbeAccount(() => null);
+            Assert.IsFalse(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "account-poll", out _));
+
+            brokerage.ProbeAccount(() => Array.Empty<Brokerages.Binance.Messages.BalanceEntry>());
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "account-poll", out var at));
+            Assert.Less((DateTime.UtcNow - at).TotalSeconds, 5);
+        }
+
+        [Test]
+        public void AccountProbeUsesTheInstanceMarketName()
+        {
+            var brokerage = TradingInstance(new BinanceUSBrokerage());
+            brokerage.ProbeAccount(() => Array.Empty<Brokerages.Binance.Messages.BalanceEntry>());
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.BinanceUS, "account-poll", out _));
+            Assert.IsFalse(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "account-poll", out _));
+        }
     }
 }

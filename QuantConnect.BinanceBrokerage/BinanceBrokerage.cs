@@ -154,6 +154,36 @@ namespace QuantConnect.Brokerages.Binance
         private LiveNodePacket _job;
         private string _webSocketBaseUrl;
         private Timer _keepAliveTimer;
+
+        /// <summary>
+        /// The venue's short-cycle liveness probe. The user stream pushes only on events and the
+        /// listen-key keep-alive fires every 30 minutes (23.5 hours for cross margin), so without
+        /// this a dead private connection can go unnoticed for up to two days. Same shape as Gate's
+        /// 60s account poll: a signed REST read that the venue must answer, stamped on success.
+        /// </summary>
+        private Timer _accountPollTimer;
+        private const string AccountPollChannel = "account-poll";
+        private const double AccountPollIntervalMs = 60 * 1000;
+
+        /// <summary>
+        /// One account probe: runs <paramref name="query"/> and stamps <c>account-poll</c> only when
+        /// the venue actually answered. A throw or a null reply leaves the channel untouched, so the
+        /// adjudicator's threshold (2x the interval) turns a dead REST path into "没验到".
+        /// </summary>
+        internal void ProbeAccount(Func<Messages.BalanceEntry[]> query)
+        {
+            try
+            {
+                if (query() != null)
+                {
+                    BrokerageDataService.Instance.RecordChannelHeartbeat(MarketName, AccountPollChannel);
+                }
+            }
+            catch (Exception exception)
+            {
+                Log.Error($"BinanceBrokerage.ProbeAccount(): {MarketName} account probe failed, {AccountPollChannel} not stamped: {exception.Message}");
+            }
+        }
         private Timer _reconnectTimer;
         private Lazy<BinanceBaseRestApiClient> _apiClientLazy;
 
@@ -810,6 +840,7 @@ namespace QuantConnect.Brokerages.Binance
         public override void Dispose()
         {
             _keepAliveTimer.DisposeSafely();
+            _accountPollTimer.DisposeSafely();
             _reconnectTimer.DisposeSafely();
             if (_apiClientLazy?.IsValueCreated == true)
             {
@@ -931,6 +962,12 @@ namespace QuantConnect.Brokerages.Binance
                     }
 
                     Connect(apiClient.SessionId);
+
+                    // Every mode, WsApiSignature included: this is the one probe that does not
+                    // depend on how the private stream authenticates.
+                    _accountPollTimer = new Timer { Interval = AccountPollIntervalMs, AutoReset = true };
+                    _accountPollTimer.Elapsed += (s, e) => ProbeAccount(apiClient.GetCashBalance);
+                    _accountPollTimer.Start();
 
                     return apiClient;
                 });
