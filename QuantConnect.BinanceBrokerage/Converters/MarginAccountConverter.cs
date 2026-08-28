@@ -46,8 +46,35 @@ namespace QuantConnect.Brokerages.Binance.Converters
 
             return new AccountInformation()
             {
-                Balances = balances
+                Balances = balances,
+                BorrowEnabled = Read(token, "borrowEnabled")?.Value<bool>() ?? false,
+                MarginLevel = Decimal(token, "marginLevel"),
+                CollateralMarginLevel = Decimal(token, "collateralMarginLevel"),
+                TotalCollateralValueInUSDT = Decimal(token, "totalCollateralValueInUSDT"),
+                TotalNetAssetOfBtc = Decimal(token, "totalNetAssetOfBtc"),
+                TotalLiabilityOfBtc = Decimal(token, "totalLiabilityOfBtc"),
+                AccountType = Read(token, "accountType")?.Value<string>()
             };
+        }
+
+        /// <summary>
+        /// Names are matched case-insensitively because this one payload mixes both conventions:
+        /// <c>TotalCollateralValueInUSDT</c> and <c>CollateralMarginLevel</c> are capitalised while
+        /// <c>marginLevel</c> and <c>borrowEnabled</c> are not. A case-sensitive lookup would silently
+        /// read those two as zero, and a zero collateral level looks exactly like an account about to
+        /// be liquidated.
+        /// </summary>
+        private static JToken Read(JObject token, string name)
+        {
+            var value = token.GetValue(name, StringComparison.OrdinalIgnoreCase);
+            return value == null || value.Type == JTokenType.Null ? null : value;
+        }
+
+        /// <summary>Binance sends these numbers as strings; a missing field stays at zero.</summary>
+        private static decimal Decimal(JObject token, string name)
+        {
+            var value = Read(token, name);
+            return value == null ? 0m : value.Value<decimal>();
         }
 
         public override void WriteJson(JsonWriter writer, object value, JsonSerializer serializer)

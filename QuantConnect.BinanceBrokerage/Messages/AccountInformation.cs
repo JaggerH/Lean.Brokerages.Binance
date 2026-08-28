@@ -20,6 +20,32 @@ namespace QuantConnect.Brokerages.Binance.Messages
     public class AccountInformation
     {
         public BalanceEntry[] Balances { get; set; }
+
+        /// <summary>
+        /// Account-level fields of <c>GET /sapi/v1/margin/account</c> (cross margin). Every other
+        /// account endpoint leaves them at their defaults, so a default here means "this account
+        /// type does not report it", not "zero" — <c>BorrowEnabled == false</c> in particular is
+        /// only meaningful on a cross-margin reply.
+        /// </summary>
+        public bool BorrowEnabled { get; set; }
+
+        /// <summary>Ratio, not a rate: total asset value / total liability. Falls toward the liquidation line (1.1).</summary>
+        public decimal MarginLevel { get; set; }
+
+        /// <summary>Same shape as <see cref="MarginLevel"/> but computed on haircut collateral value.</summary>
+        public decimal CollateralMarginLevel { get; set; }
+
+        /// <summary>Collateral value after per-asset haircuts, quoted in USDT.</summary>
+        public decimal TotalCollateralValueInUSDT { get; set; }
+
+        /// <summary>Net account value expressed in BTC.</summary>
+        public decimal TotalNetAssetOfBtc { get; set; }
+
+        /// <summary>Borrowed value expressed in BTC.</summary>
+        public decimal TotalLiabilityOfBtc { get; set; }
+
+        /// <summary>Margin account tier, e.g. <c>MARGIN_1</c>.</summary>
+        public string AccountType { get; set; }
     }
 
 #pragma warning restore 1591

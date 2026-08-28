@@ -13,9 +13,13 @@
  * limitations under the License.
 */
 
+using System;
 using System.Collections.Generic;
+using System.Net;
 using Newtonsoft.Json;
+using RestSharp;
 using QuantConnect.Brokerages.Binance.Converters;
+using QuantConnect.Brokerages.Binance.Messages;
 using QuantConnect.Securities;
 using QuantConnect.Util;
 using Order = QuantConnect.Orders.Order;
@@ -65,6 +69,37 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         protected override JsonConverter CreateAccountConverter() => new MarginAccountConverter();
+
+        /// <summary>
+        /// How much of one asset this account can borrow right now (<c>GET /sapi/v1/margin/maxBorrowable</c>,
+        /// request weight 50 per asset).
+        /// </summary>
+        /// <remarks>
+        /// The returned amount already accounts for the per-asset collateral haircut, the account's
+        /// VIP borrow cap and the lending pool's remaining balance — none of which is computable
+        /// from outside, which is why buying power is read from here rather than derived.
+        /// THROWS on a failed request: a caller that reads a refusal as "can borrow nothing" would
+        /// silently park the strategy, and one that reads it as unlimited would get orders rejected.
+        /// </remarks>
+        public virtual MaxBorrowable GetMaxBorrowable(string asset)
+        {
+            // Signed GET: Binance requires the parameters in the query string AND the signature
+            // computed over that exact string, so the query is assembled here rather than handed to
+            // ExecuteRestRequestWithSignature, which signs only "timestamp=...".
+            var query = $"asset={asset}&timestamp={GetNonce()}";
+            var request = new RestRequest($"{ApiPrefix}/maxBorrowable?{query}&signature={AuthenticationToken(query)}", Method.GET);
+            request.AddHeader(KeyHeader, ApiKey);
+
+            var response = ExecuteRestRequest(request);
+            if (response.StatusCode != HttpStatusCode.OK)
+            {
+                throw new Exception($"BinanceCrossMarginRestApiClient.GetMaxBorrowable({asset}): request failed: " +
+                    $"[{(int)response.StatusCode}] {response.StatusDescription}, Content: {response.Content}, " +
+                    $"ErrorMessage: {response.ErrorMessage}");
+            }
+
+            return JsonConvert.DeserializeObject<MaxBorrowable>(response.Content);
+        }
 
         protected override IDictionary<string, object> CreateOrderBody(Order order)
         {

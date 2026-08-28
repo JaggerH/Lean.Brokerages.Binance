@@ -21,6 +21,8 @@ using Moq;
 using Newtonsoft.Json;
 using NUnit.Framework;
 using QuantConnect.Brokerages.Binance.Enums;
+using QuantConnect.Data;
+using QuantConnect.Data.Market;
 using QuantConnect.Interfaces;
 using QuantConnect.Orders;
 using QuantConnect.Securities;
@@ -482,6 +484,246 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
             Assert.IsTrue(plane.TryGetCurrencyBalance(Market.BinanceUS, "BTC", out _));
             Assert.IsFalse(plane.TryGetCurrencyBalance(Market.Binance, "BTC", out _));
+        }
+
+        // ====================================================================
+        // Cross margin -> margin slot
+        // spec: Lean docs/superpowers/specs/2026-08-28-binance-ibkr-margin-slot-design.md
+        // ====================================================================
+
+        private static SecurityManager SecuritiesOf(BinanceBrokerage brokerage) =>
+            ((IAlgorithm)typeof(BinanceBrokerage)
+                .GetField("_algorithm", BindingFlags.Instance | BindingFlags.NonPublic)
+                .GetValue(brokerage)).Securities;
+
+        /// <summary>
+        /// Subscribes one cross-margin pair on the instance's algorithm. The set of assets whose
+        /// borrowable amount has to be asked for comes off these securities, so a test that wants
+        /// BTC in that set has to put a BTC pair here.
+        /// </summary>
+        private static void AddCryptoPair(BinanceBrokerage brokerage, string market, string baseCurrency, string quoteCurrency, decimal price)
+        {
+            var symbol = Symbol.Create($"{baseCurrency}{quoteCurrency}", SecurityType.Crypto, market);
+            var config = new SubscriptionDataConfig(typeof(TradeBar), symbol, Resolution.Minute,
+                TimeZones.Utc, TimeZones.Utc, false, false, false);
+            var security = new QuantConnect.Securities.Crypto.Crypto(
+                SecurityExchangeHours.AlwaysOpen(TimeZones.Utc),
+                new Cash(quoteCurrency, 0m, 1m),
+                new Cash(baseCurrency, 0m, 0m),
+                config,
+                SymbolProperties.GetDefault(quoteCurrency),
+                new CashBook(),
+                RegisteredSecurityDataTypesProvider.Null);
+            security.SetMarketPrice(new Tick { Symbol = symbol, Value = price, Time = DateTime.UtcNow });
+            SecuritiesOf(brokerage).Add(symbol, security);
+        }
+
+        private static Messages.AccountInformation MarginAccount(bool borrowEnabled, params Messages.BalanceEntry[] balances) =>
+            new()
+            {
+                BorrowEnabled = borrowEnabled,
+                MarginLevel = 3.1m,
+                CollateralMarginLevel = 2.9m,
+                TotalCollateralValueInUSDT = 10000m,
+                AccountType = "MARGIN_1",
+                Balances = balances
+            };
+
+        private static Func<string, Messages.MaxBorrowable> Borrowable(params (string Asset, decimal Amount)[] amounts) =>
+            asset =>
+            {
+                foreach (var entry in amounts)
+                {
+                    if (entry.Asset == asset)
+                    {
+                        return new Messages.MaxBorrowable { Amount = entry.Amount, BorrowLimit = entry.Amount * 10m };
+                    }
+                }
+                return null;
+            };
+
+        private static Func<string, decimal> Prices(params (string Asset, decimal Price)[] prices) =>
+            asset =>
+            {
+                foreach (var entry in prices)
+                {
+                    if (entry.Asset == asset)
+                    {
+                        return entry.Price;
+                    }
+                }
+                return 0m;
+            };
+
+        /// <summary>
+        /// The short leg borrows the BASE coin, and that pool can be far smaller than the quote
+        /// side's. Reporting the larger of the two as buying power gets the short order rejected by
+        /// the venue after the long leg is already on — so the account-wide number is the MINIMUM
+        /// over every asset this strategy might have to borrow, priced in the quote currency.
+        /// </summary>
+        [Test]
+        public void CrossMarginAvailableIsTheSmallerOfQuoteAndBaseBorrowables()
+        {
+            var brokerage = TradingInstance();
+            AddCryptoPair(brokerage, Market.Binance, "BTC", "USDT", 60000m);
+
+            var account = MarginAccount(true,
+                Margin("USDT", 8000m, 0m, 0m, 8000m),
+                Margin("BTC", 0.05m, 0m, 0.02m, 0.05m));
+
+            brokerage.WriteCrossMarginMargin(
+                account,
+                Borrowable(("USDT", 5000m), ("BTC", 0.04m)),
+                Prices(("USDT", 1m), ("BTC", 60000m)),
+                "USDT");
+
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetMargin(Market.Binance, out var margin));
+            Assert.AreEqual(2400m, margin.AvailableMargin,
+                "BTC 侧只能借 0.04 枚（= 2400 USDT），报 USDT 侧的 5000 会让做空腿在下单时被拒");
+            Assert.AreEqual(11000m, margin.TotalEquity, "净持币按 quote 计价之和：8000 + 0.05 * 60000");
+            Assert.AreEqual(1200m, margin.TotalLiability, "借出的 0.02 BTC 按 60000 折 1200");
+            Assert.AreEqual(10000m, margin.MarginBalance, "MarginBalance 直接取 TotalCollateralValueInUSDT，不自己算折扣");
+            Assert.AreEqual(3.1m, margin.MaintenanceMarginRate, "Binance 这一栏装的是 marginLevel（水平比值）");
+            Assert.AreEqual(2.9m, margin.InitialMarginRate, "Binance 这一栏装的是 collateralMarginLevel（水平比值）");
+            Assert.AreEqual(0m, margin.InitialMarginUsed, "Binance 不报占用保证金——不编数");
+            Assert.AreEqual(0m, margin.MaintenanceMarginUsed, "同上");
+            Assert.Less((DateTime.UtcNow - margin.LastUpdated).TotalSeconds, 5);
+        }
+
+        /// <summary>
+        /// The exchange has already said no borrowing is allowed on this account. Anything other
+        /// than zero here would hand the buying-power model a number the venue will refuse.
+        /// </summary>
+        [Test]
+        public void CrossMarginBorrowDisabledWritesZeroAvailable()
+        {
+            var brokerage = TradingInstance();
+            AddCryptoPair(brokerage, Market.Binance, "BTC", "USDT", 60000m);
+
+            brokerage.WriteCrossMarginMargin(
+                MarginAccount(false, Margin("USDT", 8000m, 0m, 0m, 8000m)),
+                _ => throw new Exception("maxBorrowable must not be asked when borrowing is disabled"),
+                Prices(("USDT", 1m), ("BTC", 60000m)),
+                "USDT");
+
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetMargin(Market.Binance, out var margin));
+            Assert.AreEqual(0m, margin.AvailableMargin, "交易所已明说不让借了");
+            Assert.AreEqual(8000m, margin.TotalEquity, "不能借不等于没有权益——权益/负债照写");
+        }
+
+        /// <summary>
+        /// A missing price makes every converted number short by exactly the leg nobody could price,
+        /// and the reader has no way to tell a short number from a real one. Writing nothing is the
+        /// loud outcome: the slot goes stale and the composite layer falls back to its own estimate.
+        /// </summary>
+        [Test]
+        public void CrossMarginMissingPriceWritesNothing()
+        {
+            var brokerage = TradingInstance();
+            AddCryptoPair(brokerage, Market.Binance, "BTC", "USDT", 60000m);
+
+            brokerage.WriteCrossMarginMargin(
+                MarginAccount(true, Margin("USDT", 8000m, 0m, 0m, 8000m), Margin("BTC", 0.05m, 0m, 0.02m, 0.05m)),
+                Borrowable(("USDT", 5000m), ("BTC", 0.04m)),
+                Prices(("USDT", 1m)),
+                "USDT");
+
+            Assert.IsFalse(BrokerageDataService.Instance.TryGetMargin(Market.Binance, out _),
+                "BTC 没价格就换算不出来，写一个少一截的可用额比不写更危险");
+        }
+
+        /// <summary>
+        /// The margin write hangs off the same sweep as balances and positions, but it is the only
+        /// one of the three that depends on extra requests. A failure there must not cost the sweep
+        /// its stamps — those vouch for the balance/position writes, which already landed.
+        /// </summary>
+        [Test]
+        public void CrossMarginMaxBorrowableFailureWritesNothingButSweepStillStamps()
+        {
+            var brokerage = TradingInstance();
+            AddCryptoPair(brokerage, Market.Binance, "BTC", "USDT", 60000m);
+            var account = MarginAccount(true, Margin("USDT", 8000m, 0m, 0m, 8000m));
+            var prices = Prices(("USDT", 1m), ("BTC", 60000m));
+
+            brokerage.SweepAccount(
+                () => account.Balances,
+                NoHoldings,
+                () => brokerage.WriteCrossMarginMargin(account, _ => throw new Exception("maxBorrowable down"), prices, "USDT"));
+
+            var plane = BrokerageDataService.Instance;
+            Assert.IsFalse(plane.TryGetMargin(Market.Binance, out _), "maxBorrowable 抛错的那轮不写 margin");
+            Assert.IsTrue(plane.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out _),
+                "margin 写不成不影响余额/持仓——它们已经写进去了，戳照盖");
+            Assert.IsTrue(plane.TryGetChannelHeartbeat(Market.Binance, "account-poll", out _));
+            Assert.IsTrue(plane.TryGetCurrencyBalance(Market.Binance, "USDT", out _));
+
+            // Same for an empty reply: no exception, just nothing to read.
+            brokerage.SweepAccount(
+                () => account.Balances,
+                NoHoldings,
+                () => brokerage.WriteCrossMarginMargin(account, _ => null, prices, "USDT"));
+
+            Assert.IsFalse(plane.TryGetMargin(Market.Binance, out _), "maxBorrowable 回空同样不写");
+            Assert.IsTrue(plane.TryGetChannelHeartbeat(Market.Binance, "account-poll", out _));
+        }
+
+        /// <summary>
+        /// The venue key is the instance's own <c>MarketName</c>: a Binance.US account's borrowable
+        /// amount filed under <c>binance</c> would size orders on the other exchange.
+        /// </summary>
+        [Test]
+        public void CrossMarginUsesTheInstanceMarketName()
+        {
+            var brokerage = TradingInstance(new BinanceUSBrokerage());
+            AddCryptoPair(brokerage, Market.BinanceUS, "BTC", "USDT", 60000m);
+
+            brokerage.WriteCrossMarginMargin(
+                MarginAccount(true, Margin("USDT", 8000m, 0m, 0m, 8000m)),
+                Borrowable(("USDT", 5000m), ("BTC", 0.04m)),
+                Prices(("USDT", 1m), ("BTC", 60000m)),
+                "USDT");
+
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetMargin(Market.BinanceUS, out _));
+            Assert.IsFalse(BrokerageDataService.Instance.TryGetMargin(Market.Binance, out _),
+                "BinanceUS 的可用保证金不许填到 binance 的槽位里");
+        }
+
+        /// <summary>
+        /// The converter used to keep only <c>userAssets</c> and drop the account-level fields the
+        /// margin slot is made of. Real payload casing is inconsistent (<c>TotalCollateralValueInUSDT</c>
+        /// and <c>CollateralMarginLevel</c> are capitalised, the rest are not), which is why the
+        /// converter matches names case-insensitively — this fixture is the documented shape.
+        /// </summary>
+        [Test]
+        public void MarginAccountConverterReadsAccountLevelFields()
+        {
+            const string payload = @"{
+                ""borrowEnabled"": true,
+                ""marginLevel"": ""11.64405625"",
+                ""CollateralMarginLevel"": ""5.4184"",
+                ""totalAssetOfBtc"": ""6.82728457"",
+                ""totalLiabilityOfBtc"": ""0.58633215"",
+                ""totalNetAssetOfBtc"": ""6.24095242"",
+                ""TotalCollateralValueInUSDT"": ""5.82728457"",
+                ""transferEnabled"": true,
+                ""accountType"": ""MARGIN_1"",
+                ""userAssets"": [
+                    {""asset"": ""BTC"", ""borrowed"": ""0.00000000"", ""free"": ""0.00499500"", ""interest"": ""0.00000000"", ""locked"": ""0.00000000"", ""netAsset"": ""0.00499500""}
+                ]
+            }";
+
+            var account = JsonConvert.DeserializeObject<Messages.AccountInformation>(
+                payload, new Converters.MarginAccountConverter());
+
+            Assert.IsTrue(account.BorrowEnabled);
+            Assert.AreEqual(11.64405625m, account.MarginLevel);
+            Assert.AreEqual(5.4184m, account.CollateralMarginLevel);
+            Assert.AreEqual(5.82728457m, account.TotalCollateralValueInUSDT);
+            Assert.AreEqual(6.24095242m, account.TotalNetAssetOfBtc);
+            Assert.AreEqual(0.58633215m, account.TotalLiabilityOfBtc);
+            Assert.AreEqual("MARGIN_1", account.AccountType);
+            Assert.AreEqual(1, account.Balances.Length, "账户级字段不能把 userAssets 挤掉");
+            Assert.AreEqual(0.004995m, ((Messages.MarginBalance)account.Balances[0]).NetAsset);
         }
     }
 }

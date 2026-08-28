@@ -212,7 +212,7 @@ namespace QuantConnect.Brokerages.Binance
         /// leave the engine seeded from one list while the data plane holds the other.
         /// <c>null</c> when this call was skipped or failed, meaning the caller has to ask itself.
         /// </returns>
-        internal List<Holding> SweepAccount(Func<Messages.BalanceEntry[]> balances, Func<List<Holding>> holdings)
+        internal List<Holding> SweepAccount(Func<Messages.BalanceEntry[]> balances, Func<List<Holding>> holdings, Action margin = null)
         {
             lock (_sweepLock)
             {
@@ -307,6 +307,20 @@ namespace QuantConnect.Brokerages.Binance
                     plane.RecordChannelHeartbeat(MarketName, PositionsSnapshotChannel);
                     plane.RecordChannelHeartbeat(MarketName, AccountPollChannel);
 
+                    // Deliberately AFTER the stamps and inside its own catch: the margin write is the
+                    // only part of the sweep that needs extra requests (one per borrowable asset), so
+                    // letting it fail the sweep would trade a nice-to-have number for the liveness
+                    // stamps that vouch for balances and positions already written above.
+                    try
+                    {
+                        margin?.Invoke();
+                    }
+                    catch (Exception exception)
+                    {
+                        Log.Error($"BinanceBrokerage.SweepAccount(): {MarketName} margin write failed, " +
+                            $"margin slot left as it was: {exception.Message}");
+                    }
+
                     return positions;
                 }
                 catch (Exception exception)
@@ -367,6 +381,221 @@ namespace QuantConnect.Brokerages.Binance
                 UpdatedAt = now
             }
         };
+
+        /// <summary>
+        /// Writes this cross-margin account's buying power into the data plane's margin slot, in the
+        /// account's quote currency.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// <c>AvailableMargin</c> is the MINIMUM borrowable amount across the quote currency and every
+        /// base currency this strategy trades here, each priced in the quote currency. A short leg
+        /// borrows the base coin, whose lending pool can be far smaller than the quote side's;
+        /// reporting the larger number gets the short order rejected after the long leg is already on.
+        /// </para>
+        /// <para>
+        /// Binance reports no per-account margin RATES, so <c>MaintenanceMarginRate</c> carries
+        /// <c>marginLevel</c> and <c>InitialMarginRate</c> carries <c>collateralMarginLevel</c>: both
+        /// are LEVEL RATIOS (asset value / liability, falling toward the 1.1 liquidation line), not
+        /// percentages like Gate's and OKX's. A reader comparing them against a rate threshold will
+        /// get the wrong answer for this venue. <c>InitialMarginUsed</c> / <c>MaintenanceMarginUsed</c>
+        /// stay at their defaults — Binance does not report them and they are not invented here.
+        /// </para>
+        /// <para>
+        /// Nothing at all is written when any needed price is missing or any <c>maxBorrowable</c> reply
+        /// is missing: a partially converted equity or a borrowable amount short by one asset is
+        /// indistinguishable from a real one to the reader, whereas a stale slot is visibly stale and
+        /// makes the composite layer fall back to its own conservative estimate.
+        /// </para>
+        /// </remarks>
+        /// <param name="account">The cross-margin <c>/account</c> reply this sweep read.</param>
+        /// <param name="maxBorrowable">Borrowable amount per asset; null means the venue did not answer.</param>
+        /// <param name="priceInQuote">Price of an asset in the quote currency (quote itself is 1); 0 means unknown.</param>
+        /// <param name="quote">The account's quote currency, i.e. the currency this slot is denominated in.</param>
+        internal void WriteCrossMarginMargin(
+            Messages.AccountInformation account,
+            Func<string, Messages.MaxBorrowable> maxBorrowable,
+            Func<string, decimal> priceInQuote,
+            string quote)
+        {
+            if (account?.Balances == null || string.IsNullOrEmpty(quote))
+            {
+                Log.Trace($"BinanceBrokerage.WriteCrossMarginMargin(): {MarketName} no account reply or no quote currency, margin not written");
+                return;
+            }
+
+            var available = 0m;
+            if (account.BorrowEnabled)
+            {
+                // The quote currency is always in the set: the long leg borrows it, and it is the one
+                // asset that is needed even before any pair is subscribed.
+                var needed = new HashSet<string>(StringComparer.Ordinal) { quote };
+                foreach (var security in VenueCryptoSecurities())
+                {
+                    needed.Add(security.BaseCurrency.Symbol);
+                }
+
+                var first = true;
+                foreach (var asset in needed)
+                {
+                    var price = priceInQuote(asset);
+                    if (price <= 0)
+                    {
+                        Log.Trace($"BinanceBrokerage.WriteCrossMarginMargin(): {MarketName} no {quote} price for {asset}, margin not written");
+                        return;
+                    }
+
+                    var borrowable = maxBorrowable(asset);
+                    if (borrowable == null)
+                    {
+                        Log.Error($"BinanceBrokerage.WriteCrossMarginMargin(): {MarketName} empty maxBorrowable reply for {asset}, margin not written");
+                        return;
+                    }
+
+                    var inQuote = borrowable.Amount * price;
+                    if (first || inQuote < available)
+                    {
+                        available = inQuote;
+                        first = false;
+                    }
+                }
+            }
+            else
+            {
+                // The exchange has already said no: anything but zero here is buying power the venue
+                // will refuse to honour.
+                Log.Trace($"BinanceBrokerage.WriteCrossMarginMargin(): {MarketName} borrowing disabled on this account, available margin reported as 0");
+            }
+
+            var equity = 0m;
+            var liability = 0m;
+            foreach (var entry in account.Balances)
+            {
+                var borrowed = (entry as Messages.MarginBalance)?.Borrowed ?? 0m;
+                // Cross margin pads its reply with a row for every listed asset; a row holding
+                // nothing and owing nothing contributes zero whatever its price is, so an unknown
+                // price there is not a reason to drop the whole write.
+                if (entry.Amount == 0 && borrowed == 0)
+                {
+                    continue;
+                }
+
+                var price = priceInQuote(entry.Asset);
+                if (price <= 0)
+                {
+                    Log.Trace($"BinanceBrokerage.WriteCrossMarginMargin(): {MarketName} no {quote} price for held asset {entry.Asset}, margin not written");
+                    return;
+                }
+
+                equity += entry.Amount * price;
+                liability += borrowed * price;
+            }
+
+            BrokerageDataService.Instance.UpdateMargin(MarketName, new BrokerageDataService.AccountMarginData
+            {
+                TotalEquity = equity,
+                AvailableMargin = available,
+                MarginBalance = account.TotalCollateralValueInUSDT,
+                InitialMarginRate = account.CollateralMarginLevel,
+                MaintenanceMarginRate = account.MarginLevel,
+                TotalLiability = liability,
+                LastUpdated = DateTime.UtcNow
+            });
+        }
+
+        /// <summary>This venue's subscribed crypto pairs — the strategy's own trading universe here.</summary>
+        private IEnumerable<QuantConnect.Securities.Crypto.Crypto> VenueCryptoSecurities()
+        {
+            var securities = _algorithm?.Securities;
+            if (securities == null)
+            {
+                return Enumerable.Empty<QuantConnect.Securities.Crypto.Crypto>();
+            }
+
+            return securities.Values
+                .OfType<QuantConnect.Securities.Crypto.Crypto>()
+                .Where(security => security.Symbol.ID.Market == MarketName);
+        }
+
+        /// <summary>
+        /// The currency the margin slot is denominated in: the quote currency of this venue's pairs.
+        /// One strategy runs on one account, so there is normally exactly one; if a run ever mixes
+        /// them, the most common one is used and said out loud rather than picked silently.
+        /// </summary>
+        private string ResolveVenueQuoteCurrency()
+        {
+            var quotes = VenueCryptoSecurities()
+                .GroupBy(security => security.QuoteCurrency.Symbol, StringComparer.Ordinal)
+                .OrderByDescending(group => group.Count())
+                .ToList();
+
+            if (quotes.Count == 0)
+            {
+                return null;
+            }
+
+            if (quotes.Count > 1)
+            {
+                Log.Trace($"BinanceBrokerage.ResolveVenueQuoteCurrency(): {MarketName} pairs quote in " +
+                    $"{string.Join(", ", quotes.Select(group => $"{group.Key} x{group.Count()}"))}; " +
+                    $"margin reported in {quotes[0].Key}");
+            }
+
+            return quotes[0].Key;
+        }
+
+        /// <summary>Price of one unit of <paramref name="asset"/> in <paramref name="quote"/>; 0 when unknown.</summary>
+        private decimal PriceInQuote(string asset, string quote)
+        {
+            if (string.Equals(asset, quote, StringComparison.Ordinal))
+            {
+                return 1m;
+            }
+
+            var security = VenueCryptoSecurities().FirstOrDefault(s =>
+                string.Equals(s.BaseCurrency.Symbol, asset, StringComparison.Ordinal) &&
+                string.Equals(s.QuoteCurrency.Symbol, quote, StringComparison.Ordinal));
+
+            return security?.Price ?? 0m;
+        }
+
+        /// <summary>
+        /// One sweep, plus the margin write for the account types that have one. Cross margin is the
+        /// only client whose <c>/account</c> reply carries the borrowing fields, and the reply is read
+        /// ONCE here and shared with the margin write: two reads of the same endpoint a moment apart
+        /// can disagree, which would have the slot describe an account the balances never saw.
+        /// </summary>
+        private List<Holding> SweepAccountWithMargin(BinanceBaseRestApiClient apiClient)
+        {
+            // TODO: the futures clients could fill the same slot from /fapi/v2/account
+            // (totalMarginBalance / availableBalance / totalInitialMargin / totalMaintMargin), which
+            // GetAccountHoldings already reads. Not done: production does not run futures mode here,
+            // and those account-level fields are not on FuturesAccountInformation yet.
+            if (apiClient is not BinanceCrossMarginRestApiClient crossMargin)
+            {
+                return SweepAccount(apiClient.GetCashBalance, apiClient.GetAccountHoldings);
+            }
+
+            Messages.AccountInformation account = null;
+            return SweepAccount(
+                () =>
+                {
+                    account = crossMargin.GetAccountInformation();
+                    return BinanceBaseRestApiClient.ToCashBalances(account);
+                },
+                crossMargin.GetAccountHoldings,
+                () =>
+                {
+                    var quote = ResolveVenueQuoteCurrency();
+                    if (quote == null)
+                    {
+                        Log.Trace($"BinanceBrokerage.SweepAccountWithMargin(): {MarketName} has no subscribed crypto pair, margin not written");
+                        return;
+                    }
+
+                    WriteCrossMarginMargin(account, crossMargin.GetMaxBorrowable, asset => PriceInQuote(asset, quote), quote);
+                });
+        }
 
         private Timer _reconnectTimer;
         private Lazy<BinanceBaseRestApiClient> _apiClientLazy;
@@ -560,7 +789,7 @@ namespace QuantConnect.Brokerages.Binance
             // both reads come off /account, and asking twice can return two different answers.
             var holdings = IsDataQueueHandlerOnly
                 ? null
-                : SweepAccount(ApiClient.GetCashBalance, ApiClient.GetAccountHoldings);
+                : SweepAccountWithMargin(ApiClient);
 
             // Null means the sweep was skipped or failed, so it read nothing to hand over.
             holdings ??= ApiClient.GetAccountHoldings();
@@ -1161,7 +1390,7 @@ namespace QuantConnect.Brokerages.Binance
                     // Every mode, WsApiSignature included: this is the one probe that does not
                     // depend on how the private stream authenticates.
                     _accountPollTimer = new Timer { Interval = AccountPollIntervalMs, AutoReset = true };
-                    _accountPollTimer.Elapsed += (s, e) => SweepAccount(apiClient.GetCashBalance, apiClient.GetAccountHoldings);
+                    _accountPollTimer.Elapsed += (s, e) => SweepAccountWithMargin(apiClient);
                     _accountPollTimer.Start();
 
                     return apiClient;

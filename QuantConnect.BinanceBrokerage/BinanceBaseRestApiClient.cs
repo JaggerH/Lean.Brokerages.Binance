@@ -236,6 +236,31 @@ namespace QuantConnect.Brokerages.Binance
         /// <returns></returns>
         protected BalanceEntry[] GetCashBalance(string apiPrefix)
         {
+            return ToCashBalances(GetAccountInformation(apiPrefix));
+        }
+
+        /// <summary>
+        /// The whole <c>/account</c> reply, account-level fields included.
+        /// </summary>
+        /// <remarks>
+        /// <see cref="GetCashBalance()"/> keeps only the balances, which is all the engine needs; the
+        /// margin slot needs the account-level numbers off the SAME reply. Asking twice would cost a
+        /// second weighted request and could hand two callers two different snapshots of one account.
+        /// Uses <see cref="ApiPrefix"/>, so the futures clients — which read their balances off a
+        /// different prefix by overriding <see cref="GetCashBalance()"/> — must override this too
+        /// before anyone calls it on them.
+        /// </remarks>
+        public virtual AccountInformation GetAccountInformation()
+        {
+            return GetAccountInformation(ApiPrefix);
+        }
+
+        /// <summary>
+        /// The whole <c>/account</c> reply for the given API prefix. THROWS on a failed request —
+        /// an empty account is not a legal answer to a question the exchange refused.
+        /// </summary>
+        protected AccountInformation GetAccountInformation(string apiPrefix)
+        {
             var request = new RestRequest($"{apiPrefix}/account", Method.GET);
 
             var response = ExecuteRestRequestWithSignature(request);
@@ -244,8 +269,15 @@ namespace QuantConnect.Brokerages.Binance
                 throw new Exception($"BinanceBrokerage.GetCashBalance: request failed: [{(int)response.StatusCode}] {response.StatusDescription}, Content: {response.Content}, ErrorMessage: {response.ErrorMessage}");
             }
 
-            return JsonConvert
-                .DeserializeObject<AccountInformation>(response.Content, CreateAccountConverter())
+            return JsonConvert.DeserializeObject<AccountInformation>(response.Content, CreateAccountConverter());
+        }
+
+        /// <summary>
+        /// The balances an account reply carries, minus the zero rows the venue pads it with.
+        /// </summary>
+        internal static BalanceEntry[] ToCashBalances(AccountInformation account)
+        {
+            return account
                 .Balances
                 .Where(s => s.Amount != 0 || s.Asset.Equals("BNFCR", StringComparison.InvariantCultureIgnoreCase))
                 .ToArray();
