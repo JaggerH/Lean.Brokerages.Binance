@@ -720,8 +720,9 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 asset => brokerage.PriceInQuote(asset, "USDT", _ => null),
                 "USDT");
 
-            Assert.IsFalse(BrokerageDataService.Instance.TryGetMargin(Market.Binance, out _),
-                "连公开行情都问不到价的持仓，宁可不写——写出来的权益会少一截，而读者分不出来");
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetMargin(Market.Binance, out var withoutTicker));
+            Assert.AreEqual(11000m, withoutTicker.TotalEquity,
+                "行情也问不到时，不在交易的 BNB 只是被剔除（少算），不该把整个槽位卡死");
 
             brokerage.WriteCrossMarginMargin(
                 account,
@@ -731,11 +732,64 @@ namespace QuantConnect.Brokerages.Binance.Tests
                     : null),
                 "USDT");
 
-            Assert.IsTrue(BrokerageDataService.Instance.TryGetMargin(Market.Binance, out var margin),
-                "公开行情能补上没订阅的币，margin 就不该被一个手续费余额永久卡死");
-            Assert.AreEqual(12000m, margin.TotalEquity, "8000 + 0.05 * 60000 + 2 * 500");
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetMargin(Market.Binance, out var margin));
+            Assert.AreEqual(12000m, margin.TotalEquity,
+                "公开行情把没订阅的 BNB 补上了，它就该进权益：8000 + 0.05 * 60000 + 2 * 500");
             Assert.AreEqual(5400m, margin.AvailableMargin,
                 "BNB 不在交易对里，只进权益换算，不进可用额取小的集合");
+        }
+
+        /// <summary>
+        /// Dust nobody can price must not take the slot down with it. A cross-margin account collects
+        /// rows with no market against the quote currency — delisted tokens, airdrops, LD*/BETH-style
+        /// entries — and treating those like a traded leg would silently block every margin write for
+        /// the rest of the run. They are dropped from equity instead: understating equity is the
+        /// conservative direction, and the price chain still names each one once per run.
+        /// </summary>
+        [Test]
+        public void CrossMarginUntradedDustThatCannotBePricedIsExcludedInsteadOfBlocking()
+        {
+            var brokerage = TradingInstance();
+            AddCryptoPair(brokerage, Market.Binance, "BTC", "USDT", 60000m);
+
+            brokerage.WriteCrossMarginMargin(
+                MarginAccount(true,
+                    Margin("USDT", 8000m, 0m, 0m, 8000m),
+                    Margin("BTC", 0.05m, 0m, 0.02m, 0.05m),
+                    Margin("LDBTC", 0.001m, 0m, 0m, 0.001m)),
+                Borrowable(("USDT", 5000m), ("BTC", 0.04m)),
+                asset => brokerage.PriceInQuote(asset, "USDT", _ => null),
+                "USDT");
+
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetMargin(Market.Binance, out var margin),
+                "一行没人能定价的灰尘不该让整个槽位永久停摆");
+            Assert.AreEqual(11000m, margin.TotalEquity,
+                "LDBTC 不在交易的资产里，定不了价就从权益里剔除——少算是保守方向，卡死不是");
+            Assert.AreEqual(5400m, margin.AvailableMargin);
+        }
+
+        /// <summary>
+        /// The other half of the same rule: a TRADED asset that cannot be priced still blocks the
+        /// write. Its balance is part of what the strategy is actually working with, so dropping it
+        /// would hand the reader a capacity and an equity short by a whole leg.
+        /// </summary>
+        [Test]
+        public void CrossMarginUnpricedTradedAssetStillBlocksTheWrite()
+        {
+            var brokerage = TradingInstance();
+            // Subscribed but priceless: no market price yet and the ticker has nothing either.
+            AddCryptoPair(brokerage, Market.Binance, "BTC", "USDT", 0m);
+
+            brokerage.WriteCrossMarginMargin(
+                MarginAccount(true,
+                    Margin("USDT", 8000m, 0m, 0m, 8000m),
+                    Margin("BTC", 0.05m, 0m, 0.02m, 0.05m)),
+                Borrowable(("USDT", 5000m), ("BTC", 0.04m)),
+                asset => brokerage.PriceInQuote(asset, "USDT", _ => null),
+                "USDT");
+
+            Assert.IsFalse(BrokerageDataService.Instance.TryGetMargin(Market.Binance, out _),
+                "在交易的币定不了价，可用额和权益都会少一整条腿——这种时候必须不写");
         }
 
         /// <summary>

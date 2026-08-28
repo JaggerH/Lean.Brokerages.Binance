@@ -419,10 +419,15 @@ namespace QuantConnect.Brokerages.Binance
         /// stay at their defaults — Binance does not report them and they are not invented here.
         /// </para>
         /// <para>
-        /// Nothing at all is written when any needed price is missing or any <c>maxBorrowable</c> reply
-        /// is missing: a partially converted equity or a borrowable amount short by one asset is
-        /// indistinguishable from a real one to the reader, whereas a stale slot is visibly stale and
-        /// makes the composite layer fall back to its own conservative estimate.
+        /// Nothing at all is written when a TRADED asset (the quote currency or a subscribed pair's
+        /// base) cannot be priced, or when any <c>maxBorrowable</c> reply is missing: a capacity short
+        /// by one traded leg is indistinguishable from a real one to the reader, whereas a stale slot
+        /// is visibly stale and makes the composite layer fall back to its own conservative estimate.
+        /// A held asset OUTSIDE that set which cannot be priced — a delisted token, airdrop dust, an
+        /// LD*/BETH-style row with no market against the quote currency — is instead EXCLUDED from
+        /// equity and liability: understating equity is the conservative direction, while blocking the
+        /// slot on dust would silently kill every margin write for the rest of the run. Each such asset
+        /// is named once per run by the price chain, so the exclusion is visible.
         /// </para>
         /// </remarks>
         /// <param name="account">The cross-margin <c>/account</c> reply this sweep read.</param>
@@ -516,8 +521,19 @@ namespace QuantConnect.Brokerages.Binance
                 var price = priceInQuote(entry.Asset);
                 if (price <= 0)
                 {
-                    Log.Trace($"BinanceBrokerage.WriteCrossMarginMargin(): {MarketName} no {quote} price for held asset {entry.Asset}, margin not written");
-                    return;
+                    if (needed.Contains(entry.Asset))
+                    {
+                        Log.Trace($"BinanceBrokerage.WriteCrossMarginMargin(): {MarketName} no {quote} price for traded asset {entry.Asset}, margin not written");
+                        return;
+                    }
+
+                    // Dust the strategy does not trade and nothing can price (a delisted token, an
+                    // airdrop, an LD*/BETH-style row with no market against the quote currency) is
+                    // left OUT of the totals rather than blocking the slot: understating equity is
+                    // the conservative direction, while one such row would otherwise kill every
+                    // margin write for the rest of the run. The exclusion is visible in the log —
+                    // the price chain reports each unpriceable asset once per run.
+                    continue;
                 }
 
                 equity += entry.Amount * price;
@@ -695,10 +711,24 @@ namespace QuantConnect.Brokerages.Binance
                         return;
                     }
 
+                    // One price per asset per sweep: the same asset is asked about twice (once for
+                    // capacity, once for equity), and each miss on the first link costs a ticker
+                    // request. The memo lives for this sweep only — a price cached across sweeps
+                    // would be a stale number wearing a fresh LastUpdated.
+                    var priced = new Dictionary<string, decimal>(StringComparer.Ordinal);
+
                     WriteCrossMarginMargin(
                         account,
                         crossMargin.GetMaxBorrowable,
-                        asset => PriceInQuote(asset, quote, crossMargin.GetTicker),
+                        asset =>
+                        {
+                            if (!priced.TryGetValue(asset, out var price))
+                            {
+                                price = PriceInQuote(asset, quote, crossMargin.GetTicker);
+                                priced[asset] = price;
+                            }
+                            return price;
+                        },
                         quote);
                 });
         }
