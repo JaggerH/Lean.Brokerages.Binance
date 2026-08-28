@@ -29,10 +29,8 @@ using QuantConnect.Securities.UnifiedMargin;
 namespace QuantConnect.Brokerages.Binance.Tests
 {
     /// <summary>
-    /// Binance writes into the process-level data plane the Python adjudicator reads. What it writes
-    /// is liveness only — it never reports a position or a balance there, so it must never claim the
-    /// holdings list is complete either; leg reconciliation for a Binance leg stays "没验到" by design.
-    /// Covered here:
+    /// Binance writes into the process-level data plane the Python adjudicator reads: liveness
+    /// stamps, per-currency balances, and venue-reported futures positions. Covered here:
     /// <list type="bullet">
     ///   <item><c>user-data</c> — stamped on every user-stream message, and only by an instance that
     ///   actually consumes that stream (a data-queue-handler-only instance must stay silent).</item>
@@ -40,8 +38,13 @@ namespace QuantConnect.Brokerages.Binance.Tests
     ///   <see cref="BinanceUSBrokerage"/> cannot vouch for the <c>binance</c> venue.</item>
     ///   <item>the listen-key channel name follows the connection mode, because the name carries an
     ///   implied staleness threshold and the modes' probe intervals differ by 47x.</item>
+    ///   <item>the 60s account sweep — balance fields taken per entry subtype, positions written as
+    ///   the venue reports them, entries that dropped out of the reply zeroed, and both
+    ///   <c>positions-snapshot</c> and <c>account-poll</c> stamped only after every write landed.
+    ///   A half-finished sweep must overwrite nothing and stamp nothing.</item>
     /// </list>
-    /// Spec: Lean docs/superpowers/specs/2026-08-28-venue-liveness-heartbeats-design.md.
+    /// Spec: Lean docs/superpowers/specs/2026-08-28-venue-liveness-heartbeats-design.md and
+    /// docs/superpowers/specs/2026-08-28-binance-ibkr-position-writes-design.md.
     /// </summary>
     [TestFixture]
     public class BinanceDataPlaneTests
@@ -157,31 +160,182 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 "行情专用实例不消费用户数据流，它盖的戳只会让裁决器以为私有流还活着");
         }
 
-        [Test]
-        public void AccountProbeStampsOnlyWhenTheVenueAnswered()
+        private static Messages.SpotBalance Spot(string asset, decimal free, decimal locked) =>
+            new() { Asset = asset, Free = free, Locked = locked };
+
+        private static Messages.MarginBalance Margin(string asset, decimal free, decimal locked, decimal borrowed, decimal net) =>
+            new() { Asset = asset, Free = free, Locked = locked, Borrowed = borrowed, NetAsset = net };
+
+        private static Messages.FutureBalance Future(string asset, decimal free, decimal locked, decimal wallet) =>
+            new() { Asset = asset, Free = free, Locked = locked, WalletBalance = wallet };
+
+        private static Holding Perp(string ticker, decimal qty, decimal avg) => new()
         {
-            // 60s 一次的账户探针是这个场所唯一的短周期活性证据：用户流有事才推，listenKey 续期
-            // 半小时到一天一次。回包了才盖；抛错或空回包都不盖——不盖才会被裁决器判"没验到"。
+            Symbol = Symbol.Create(ticker, SecurityType.CryptoFuture, Market.Binance),
+            Quantity = qty,
+            AveragePrice = avg
+        };
+
+        private static Messages.BalanceEntry[] NoBalances() => Array.Empty<Messages.BalanceEntry>();
+
+        private static List<Holding> NoHoldings() => new();
+
+        /// <summary>
+        /// Each balance subtype carries its equity in a different field. Reading <c>Free + Locked</c>
+        /// off a cross-margin entry would report gross coins held while the strategy's own book
+        /// carries the net — a short leg would read as a long one of the same size.
+        /// </summary>
+        [Test]
+        public void SweepWritesBalancesByEntryKind()
+        {
             var brokerage = TradingInstance();
 
-            brokerage.ProbeAccount(() => throw new Exception("REST down"));
-            Assert.IsFalse(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "account-poll", out _));
+            brokerage.SweepAccount(
+                () => new Messages.BalanceEntry[] { Spot("BTC", 1m, 0.5m), Margin("ETH", 2m, 0m, 3m, -1m), Future("USDT", 100m, 0m, 100m) },
+                NoHoldings);
 
-            brokerage.ProbeAccount(() => null);
-            Assert.IsFalse(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "account-poll", out _));
+            var plane = BrokerageDataService.Instance;
 
-            brokerage.ProbeAccount(() => Array.Empty<Brokerages.Binance.Messages.BalanceEntry>());
-            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "account-poll", out var at));
-            Assert.Less((DateTime.UtcNow - at).TotalSeconds, 5);
+            Assert.IsTrue(plane.TryGetCurrencyBalance(Market.Binance, "BTC", out var btc));
+            Assert.AreEqual(1m, btc.AvailableBalance);
+            Assert.AreEqual(0.5m, btc.FrozenBalance);
+            Assert.AreEqual(1.5m, btc.Equity, "现货的净持币就是 Free + Locked");
+            Assert.AreEqual(0m, btc.Borrowed);
+
+            Assert.IsTrue(plane.TryGetCurrencyBalance(Market.Binance, "ETH", out var eth));
+            Assert.AreEqual(2m, eth.AvailableBalance);
+            Assert.AreEqual(0m, eth.FrozenBalance);
+            Assert.AreEqual(-1m, eth.Equity, "全仓杠杆的净持币是 NetAsset，空头为负——不能用 Free + Locked 顶替");
+            Assert.AreEqual(3m, eth.Borrowed);
+
+            Assert.IsTrue(plane.TryGetCurrencyBalance(Market.Binance, "USDT", out var usdt));
+            Assert.AreEqual(100m, usdt.Equity, "U 本位钱包的净值在 WalletBalance");
+
+            Assert.IsTrue(plane.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out _));
+            Assert.IsTrue(plane.TryGetChannelHeartbeat(Market.Binance, "account-poll", out _));
         }
 
         [Test]
-        public void AccountProbeUsesTheInstanceMarketName()
+        public void SweepWritesHoldingsAsVenuePositions()
+        {
+            var brokerage = TradingInstance();
+            var symbol = Symbol.Create("BTCUSDT", SecurityType.CryptoFuture, Market.Binance);
+
+            brokerage.SweepAccount(NoBalances, () => new List<Holding> { Perp("BTCUSDT", 0.5m, 60000m) });
+
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetSecurityPosition(symbol, out var position));
+            Assert.AreEqual(0.5m, position.Quantity);
+            Assert.AreEqual(60000m, position.AveragePrice);
+        }
+
+        /// <summary>
+        /// The REST replies only carry non-zero entries, so a leg that was closed since the last
+        /// sweep simply stops appearing. Leaving the old number in place would make a flat position
+        /// read as still open forever — the reconciler would compare against a stale ghost and pass.
+        /// </summary>
+        [Test]
+        public void SweepZeroesEntriesThatDroppedOut()
+        {
+            var brokerage = TradingInstance();
+            var symbol = Symbol.Create("BTCUSDT", SecurityType.CryptoFuture, Market.Binance);
+
+            brokerage.SweepAccount(
+                () => new Messages.BalanceEntry[] { Spot("BTC", 1m, 0m) },
+                () => new List<Holding> { Perp("BTCUSDT", 0.5m, 60000m) });
+
+            brokerage.SweepAccount(NoBalances, NoHoldings);
+
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetCurrencyBalance(Market.Binance, "BTC", out var btc));
+            Assert.AreEqual(0m, btc.Equity);
+            Assert.AreEqual(0m, btc.AvailableBalance);
+            Assert.AreEqual(0m, btc.FrozenBalance);
+
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetSecurityPosition(symbol, out var position));
+            Assert.AreEqual(0m, position.Quantity, "上一轮报过、这一轮没报的持仓必须写零，否则平掉的仓在数据面里永远是旧数");
+        }
+
+        /// <summary>
+        /// A failed sweep must leave the previous complete picture untouched: no stamps, and no
+        /// zero-outs either. Zeroing on failure would turn "REST 挂了" into "交易所说平了" — the
+        /// one reading a reconciler must never make on its own.
+        /// </summary>
+        [Test]
+        public void FailedSweepStampsNothingAndKeepsLastCompleteData()
+        {
+            var brokerage = TradingInstance();
+            var symbol = Symbol.Create("BTCUSDT", SecurityType.CryptoFuture, Market.Binance);
+
+            brokerage.SweepAccount(
+                () => new Messages.BalanceEntry[] { Spot("BTC", 1m, 0m) },
+                () => new List<Holding> { Perp("BTCUSDT", 0.5m, 60000m) });
+
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out var snapshotAt));
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "account-poll", out var pollAt));
+
+            brokerage.SweepAccount(() => throw new Exception("REST down"), NoHoldings);
+            AssertLastCompleteSweepSurvived(symbol, snapshotAt, pollAt);
+
+            brokerage.SweepAccount(NoBalances, () => throw new Exception("REST down"));
+            AssertLastCompleteSweepSurvived(symbol, snapshotAt, pollAt);
+
+            brokerage.SweepAccount(() => null, NoHoldings);
+            AssertLastCompleteSweepSurvived(symbol, snapshotAt, pollAt);
+
+            brokerage.SweepAccount(NoBalances, () => null);
+            AssertLastCompleteSweepSurvived(symbol, snapshotAt, pollAt);
+        }
+
+        private static void AssertLastCompleteSweepSurvived(Symbol symbol, DateTime snapshotAt, DateTime pollAt)
+        {
+            var plane = BrokerageDataService.Instance;
+
+            Assert.IsTrue(plane.TryGetCurrencyBalance(Market.Binance, "BTC", out var btc));
+            Assert.AreEqual(1m, btc.Equity, "扫描失败不许把上一份完整数据写成零——那是把「没查到」冒充成「交易所说平了」");
+
+            Assert.IsTrue(plane.TryGetSecurityPosition(symbol, out var position));
+            Assert.AreEqual(0.5m, position.Quantity);
+
+            Assert.IsTrue(plane.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out var snapshotNow));
+            Assert.AreEqual(snapshotAt, snapshotNow, "半份数据不许盖 positions-snapshot");
+            Assert.IsTrue(plane.TryGetChannelHeartbeat(Market.Binance, "account-poll", out var pollNow));
+            Assert.AreEqual(pollAt, pollNow, "半份数据不许盖 account-poll");
+        }
+
+        /// <summary>
+        /// A genuinely flat account still has to be vouched for: without the stamps the adjudicator
+        /// reads the whole venue as "没验到" and never converges.
+        /// </summary>
+        [Test]
+        public void EmptyButSuccessfulSweepStillStamps()
+        {
+            var brokerage = TradingInstance();
+
+            brokerage.SweepAccount(NoBalances, NoHoldings);
+
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out var at));
+            Assert.Less((DateTime.UtcNow - at).TotalSeconds, 5);
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "account-poll", out _));
+        }
+
+        /// <summary>
+        /// The venue key is the instance's own <c>MarketName</c>. A Binance.US sweep filed under
+        /// <c>binance</c> would have one account's balances vouching for another's.
+        /// </summary>
+        [Test]
+        public void SweepUsesTheInstanceMarketName()
         {
             var brokerage = TradingInstance(new BinanceUSBrokerage());
-            brokerage.ProbeAccount(() => Array.Empty<Brokerages.Binance.Messages.BalanceEntry>());
-            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.BinanceUS, "account-poll", out _));
-            Assert.IsFalse(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "account-poll", out _));
+
+            brokerage.SweepAccount(() => new Messages.BalanceEntry[] { Spot("BTC", 1m, 0m) }, NoHoldings);
+
+            var plane = BrokerageDataService.Instance;
+            Assert.IsTrue(plane.TryGetChannelHeartbeat(Market.BinanceUS, "positions-snapshot", out _));
+            Assert.IsTrue(plane.TryGetChannelHeartbeat(Market.BinanceUS, "account-poll", out _));
+            Assert.IsFalse(plane.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out _));
+            Assert.IsFalse(plane.TryGetChannelHeartbeat(Market.Binance, "account-poll", out _));
+
+            Assert.IsTrue(plane.TryGetCurrencyBalance(Market.BinanceUS, "BTC", out _));
+            Assert.IsFalse(plane.TryGetCurrencyBalance(Market.Binance, "BTC", out _));
         }
     }
 }

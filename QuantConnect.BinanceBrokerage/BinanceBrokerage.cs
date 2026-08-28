@@ -156,34 +156,174 @@ namespace QuantConnect.Brokerages.Binance
         private Timer _keepAliveTimer;
 
         /// <summary>
-        /// The venue's short-cycle liveness probe. The user stream pushes only on events and the
-        /// listen-key keep-alive fires every 30 minutes (23.5 hours for cross margin), so without
-        /// this a dead private connection can go unnoticed for up to two days. Same shape as Gate's
-        /// 60s account poll: a signed REST read that the venue must answer, stamped on success.
+        /// Drives the account sweep, which doubles as the venue's short-cycle liveness probe. The
+        /// user stream pushes only on events and the listen-key keep-alive fires every 30 minutes
+        /// (23.5 hours for cross margin), so without this a dead private connection can go unnoticed
+        /// for up to two days. Same shape as Gate's 60s account poll: a signed REST read that the
+        /// venue must answer, whose reply is written into the data plane and stamped on success.
         /// </summary>
         private Timer _accountPollTimer;
         private const string AccountPollChannel = "account-poll";
+        private const string PositionsSnapshotChannel = "positions-snapshot";
         private const double AccountPollIntervalMs = 60 * 1000;
 
+        private readonly object _sweepLock = new();
+        private bool _sweepInProgress;
+
         /// <summary>
-        /// One account probe: runs <paramref name="query"/> and stamps <c>account-poll</c> only when
-        /// the venue actually answered. A throw or a null reply leaves the channel untouched, so the
-        /// adjudicator's threshold (2x the interval) turns a dead REST path into "没验到".
+        /// What the previous successful sweep reported. The REST replies carry only non-zero
+        /// entries, so an entry that disappears means "closed", not "unchanged" — without this the
+        /// data plane would keep serving the last non-zero number for a position that is now flat.
         /// </summary>
-        internal void ProbeAccount(Func<Messages.BalanceEntry[]> query)
+        private HashSet<string> _lastSweptCurrencies = new(StringComparer.OrdinalIgnoreCase);
+        private HashSet<Symbol> _lastSweptPositions = new();
+
+        /// <summary>
+        /// One full account sweep: balances and positions are both written into the data plane, and
+        /// only then are <c>positions-snapshot</c> and <c>account-poll</c> stamped.
+        /// </summary>
+        /// <remarks>
+        /// If either query fails, nothing is written at all — not even the zero-outs — and neither
+        /// channel is stamped. Half a reply must never overwrite a whole one: zeroing on a failed
+        /// query would turn "the REST path is down" into "the venue says the position is flat", and
+        /// stamping on a partial write would have the adjudicator vouch for numbers nobody read.
+        /// A missing stamp is the loud outcome: the adjudicator reads it as "没验到".
+        ///
+        /// The timer thread and the engine's setup thread can both arrive here; a sweep already in
+        /// flight makes the second caller return rather than queue, since a queued sweep would only
+        /// re-read the same account a moment later.
+        /// </remarks>
+        internal void SweepAccount(Func<Messages.BalanceEntry[]> balances, Func<List<Holding>> holdings)
         {
+            lock (_sweepLock)
+            {
+                if (_sweepInProgress)
+                {
+                    return;
+                }
+                _sweepInProgress = true;
+            }
+
             try
             {
-                if (query() != null)
+                Messages.BalanceEntry[] entries;
+                List<Holding> positions;
+
+                try
                 {
-                    BrokerageDataService.Instance.RecordChannelHeartbeat(MarketName, AccountPollChannel);
+                    entries = balances() ?? throw new InvalidOperationException("null balance reply");
+                }
+                catch (Exception exception)
+                {
+                    Log.Error($"BinanceBrokerage.SweepAccount(): {MarketName} balance query failed, " +
+                        $"{PositionsSnapshotChannel}/{AccountPollChannel} not stamped: {exception.Message}");
+                    return;
+                }
+
+                try
+                {
+                    positions = holdings() ?? throw new InvalidOperationException("null holdings reply");
+                }
+                catch (Exception exception)
+                {
+                    Log.Error($"BinanceBrokerage.SweepAccount(): {MarketName} holdings query failed, " +
+                        $"{PositionsSnapshotChannel}/{AccountPollChannel} not stamped: {exception.Message}");
+                    return;
+                }
+
+                var now = DateTime.UtcNow;
+                var plane = BrokerageDataService.Instance;
+
+                var seenCurrencies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var entry in entries)
+                {
+                    plane.UpdateCurrencyBalance(MarketName, entry.Asset, ToCurrencyBalance(entry, now));
+                    seenCurrencies.Add(entry.Asset);
+                }
+
+                var seenPositions = new HashSet<Symbol>();
+                foreach (var holding in positions)
+                {
+                    plane.UpdateSecurityPosition(holding.Symbol, new BrokerageDataService.SecurityPositionData
+                    {
+                        Quantity = holding.Quantity,
+                        AveragePrice = holding.AveragePrice,
+                        ChangeReason = BrokerageDataService.PositionChangeReason.Snapshot,
+                        VenueTimeUtc = now
+                    });
+                    seenPositions.Add(holding.Symbol);
+                }
+
+                foreach (var gone in _lastSweptCurrencies)
+                {
+                    if (seenCurrencies.Contains(gone))
+                    {
+                        continue;
+                    }
+                    plane.UpdateCurrencyBalance(MarketName, gone, new BrokerageDataService.CurrencyBalance { UpdatedAt = now });
+                }
+
+                foreach (var gone in _lastSweptPositions)
+                {
+                    if (seenPositions.Contains(gone))
+                    {
+                        continue;
+                    }
+                    plane.UpdateSecurityPosition(gone, new BrokerageDataService.SecurityPositionData
+                    {
+                        ChangeReason = BrokerageDataService.PositionChangeReason.Snapshot,
+                        VenueTimeUtc = now
+                    });
+                }
+
+                _lastSweptCurrencies = seenCurrencies;
+                _lastSweptPositions = seenPositions;
+
+                plane.RecordChannelHeartbeat(MarketName, PositionsSnapshotChannel);
+                plane.RecordChannelHeartbeat(MarketName, AccountPollChannel);
+            }
+            finally
+            {
+                lock (_sweepLock)
+                {
+                    _sweepInProgress = false;
                 }
             }
-            catch (Exception exception)
-            {
-                Log.Error($"BinanceBrokerage.ProbeAccount(): {MarketName} account probe failed, {AccountPollChannel} not stamped: {exception.Message}");
-            }
         }
+
+        /// <summary>
+        /// Each balance subtype keeps its equity in a different field, so it is read per subtype
+        /// rather than computed: a cross-margin entry's <c>Free + Locked</c> is gross coins held,
+        /// while the strategy's book carries the net — a borrowed-short leg would read as a long one.
+        /// <c>AccruedInterest</c> / <c>MaxLoan</c> stay at their defaults; Binance's account
+        /// endpoints do not carry them.
+        /// </summary>
+        private BrokerageDataService.CurrencyBalance ToCurrencyBalance(Messages.BalanceEntry entry, DateTime now) => entry switch
+        {
+            Messages.MarginBalance margin => new BrokerageDataService.CurrencyBalance
+            {
+                AvailableBalance = margin.Free,
+                FrozenBalance = margin.Locked,
+                Equity = margin.NetAsset,
+                Borrowed = margin.Borrowed,
+                UpdatedAt = now
+            },
+            Messages.FutureBalance future => new BrokerageDataService.CurrencyBalance
+            {
+                AvailableBalance = future.Free,
+                FrozenBalance = future.Locked,
+                Equity = future.WalletBalance,
+                UpdatedAt = now
+            },
+            _ => new BrokerageDataService.CurrencyBalance
+            {
+                AvailableBalance = entry.Free,
+                FrozenBalance = entry.Locked,
+                Equity = entry.Free + entry.Locked,
+                UpdatedAt = now
+            }
+        };
+
         private Timer _reconnectTimer;
         private Lazy<BinanceBaseRestApiClient> _apiClientLazy;
 
@@ -368,6 +508,15 @@ namespace QuantConnect.Brokerages.Binance
         /// <returns>The list of all account holdings</returns>
         public override List<Holding> GetAccountHoldings()
         {
+            if (!IsDataQueueHandlerOnly)
+            {
+                // The engine calls this once at setup, well before the 60s timer's first tick: without
+                // it the data plane would have no positions-snapshot stamp for the first minute of the
+                // run, and every leg at this venue would read as "没验到" during exactly the window a
+                // fresh start is most likely to be wrong.
+                SweepAccount(ApiClient.GetCashBalance, ApiClient.GetAccountHoldings);
+            }
+
             var holdings = ApiClient.GetAccountHoldings();
             if (holdings.Count > 0)
             {
@@ -966,7 +1115,7 @@ namespace QuantConnect.Brokerages.Binance
                     // Every mode, WsApiSignature included: this is the one probe that does not
                     // depend on how the private stream authenticates.
                     _accountPollTimer = new Timer { Interval = AccountPollIntervalMs, AutoReset = true };
-                    _accountPollTimer.Elapsed += (s, e) => ProbeAccount(apiClient.GetCashBalance);
+                    _accountPollTimer.Elapsed += (s, e) => SweepAccount(apiClient.GetCashBalance, apiClient.GetAccountHoldings);
                     _accountPollTimer.Start();
 
                     return apiClient;
