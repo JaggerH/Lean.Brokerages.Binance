@@ -193,9 +193,11 @@ namespace QuantConnect.Brokerages.Binance
         /// </remarks>
         private string ListenKeyChannel => _connectionMode switch
         {
+            BinanceConnectionMode.StandardListenKey => "listen-key",
             BinanceConnectionMode.CrossMarginToken => "listen-key-daily",
-            BinanceConnectionMode.WsApiSignature => null,
-            _ => "listen-key"
+            // A mode nobody has classified yet reports nothing: inheriting some other mode's
+            // threshold is the bug this property exists to prevent, and no stamp fails loud.
+            _ => null
         };
 
         private string _listenKey;
@@ -337,14 +339,6 @@ namespace QuantConnect.Brokerages.Binance
         public override List<Holding> GetAccountHoldings()
         {
             var holdings = ApiClient.GetAccountHoldings();
-            // The sweep completed (an exception above skips this line on purpose). Stamped even
-            // when empty: "I looked and there is nothing" is exactly the proof the adjudicator
-            // needs to read a missing contract as flat rather than as "the feed never mentioned it".
-            // MarketName, not a Market.Binance literal: BinanceUSBrokerage is a subclass, and a
-            // literal would let a BinanceUS sweep stamp the binance venue — the adjudicator would
-            // then read "contract absent from Binance's holdings" as flat on the strength of a
-            // sweep that never touched Binance. That is the exact failure this channel prevents.
-            BrokerageDataService.Instance.RecordChannelHeartbeat(MarketName, "positions-snapshot");
             if (holdings.Count > 0)
             {
                 return holdings;

@@ -29,13 +29,18 @@ using QuantConnect.Securities.UnifiedMargin;
 namespace QuantConnect.Brokerages.Binance.Tests
 {
     /// <summary>
-    /// Binance writes into the process-level data plane the Python adjudicator reads. Without these
-    /// stamps the adjudicator cannot tell a live Binance feed from a dead one, and — worse — cannot
-    /// read "this contract is absent from the holdings list" as "flat" rather than as "nobody ever
-    /// told me about it". Channels: <c>positions-snapshot</c> (one-shot proof the holdings sweep
-    /// completed), <c>listen-key</c> (the only periodic liveness probe this venue has), and
-    /// <c>user-data</c> (informational, every user-stream message). Venue is always
-    /// <see cref="Market.Binance"/> — spot, cross-margin and USDT futures all share it.
+    /// Binance writes into the process-level data plane the Python adjudicator reads. What it writes
+    /// is liveness only — it never reports a position or a balance there, so it must never claim the
+    /// holdings list is complete either; leg reconciliation for a Binance leg stays "没验到" by design.
+    /// Covered here:
+    /// <list type="bullet">
+    ///   <item><c>user-data</c> — stamped on every user-stream message, and only by an instance that
+    ///   actually consumes that stream (a data-queue-handler-only instance must stay silent).</item>
+    ///   <item>the venue key is the instance's own <c>MarketName</c>, never a Binance literal, so a
+    ///   <see cref="BinanceUSBrokerage"/> cannot vouch for the <c>binance</c> venue.</item>
+    ///   <item>the listen-key channel name follows the connection mode, because the name carries an
+    ///   implied staleness threshold and the modes' probe intervals differ by 47x.</item>
+    /// </list>
     /// Spec: Lean docs/superpowers/specs/2026-08-28-venue-liveness-heartbeats-design.md.
     /// </summary>
     [TestFixture]
@@ -47,41 +52,10 @@ namespace QuantConnect.Brokerages.Binance.Tests
         [TearDown]
         public void Cleanup() => BrokerageDataService.Reset();
 
-        /// <summary>
-        /// A REST client that never leaves the process: the two holdings tests only care whether the
-        /// sweep returned or threw.
-        /// </summary>
-        private class StubApiClient : BinanceBaseRestApiClient
-        {
-            private readonly Func<List<Holding>> _holdings;
-
-            public StubApiClient(Func<List<Holding>> holdings)
-                : base(new SymbolPropertiesDatabaseSymbolMapper(Market.Binance), null, "key", "secret",
-                    "https://localhost", null)
-            {
-                _holdings = holdings;
-            }
-
-            public override List<Holding> GetAccountHoldings() => _holdings();
-
-            // Never reached: nothing in these tests deserializes an account payload.
-            protected override JsonConverter CreateAccountConverter() =>
-                throw new NotSupportedException();
-        }
-
         private static void SetAlgorithm(BinanceBrokerage brokerage, IAlgorithm algorithm) =>
             typeof(BinanceBrokerage)
                 .GetField("_algorithm", BindingFlags.Instance | BindingFlags.NonPublic)
                 .SetValue(brokerage, algorithm);
-
-        /// <summary>
-        /// <c>ApiClient</c> is a read-only projection of the private lazy that <c>Initialize</c>
-        /// builds; setting the lazy directly is what keeps the harness offline.
-        /// </summary>
-        private static void SetApiClient(BinanceBrokerage brokerage, BinanceBaseRestApiClient client) =>
-            typeof(BinanceBrokerage)
-                .GetField("_apiClientLazy", BindingFlags.Instance | BindingFlags.NonPublic)
-                .SetValue(brokerage, new Lazy<BinanceBaseRestApiClient>(() => client));
 
         /// <summary>
         /// A trading-shaped instance: an algorithm was injected, as in the silence tests. Takes the
@@ -112,50 +86,26 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 Message = "{\"e\":\"outboundAccountPosition\",\"E\":1564034571105,\"u\":1564034571073,\"B\":[]}"
             });
 
-        [Test]
-        public void CompletedHoldingsSweepStampsPositionsSnapshot()
-        {
-            // 裁决器要的证明："扫过了、列表里没有的就是平的"。REST 正常返回（哪怕空列表）才算扫过。
-            var brokerage = TradingInstance();
-            SetApiClient(brokerage, new StubApiClient(() => new List<Holding>()));
-
-            brokerage.GetAccountHoldings();
-
-            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out var at));
-            Assert.Less((DateTime.UtcNow - at).TotalSeconds, 5);
-        }
-
-        [Test]
-        public void FailedHoldingsSweepDoesNotStamp()
-        {
-            var brokerage = TradingInstance();
-            SetApiClient(brokerage, new StubApiClient(() => throw new Exception("REST refused")));
-
-            Assert.Throws<Exception>(() => brokerage.GetAccountHoldings());
-
-            Assert.IsFalse(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out _),
-                "扫描失败不许盖戳——否则「没有」会被当成「平的」");
-        }
-
         /// <summary>
         /// The venue key is the instance's own <c>MarketName</c>, not a Binance literal.
         /// <see cref="BinanceUSBrokerage"/> is a subclass of the class under test, so a literal
-        /// would have it stamping the <c>binance</c> venue: the adjudicator would then read a
-        /// contract missing from Binance's holdings as flat, on the strength of a sweep that only
-        /// ever asked Binance.US. A wrong stamp is worse than no stamp — no stamp fails loud.
+        /// would have a Binance.US user stream vouching for the <c>binance</c> venue: the
+        /// adjudicator would then call the Binance leg live on the strength of a feed that only ever
+        /// carried Binance.US. A wrong stamp is worse than no stamp — no stamp fails loud.
         /// </summary>
         [Test]
-        public void BinanceUSHoldingsSweepStampsItsOwnVenueAndNotBinance()
+        public void BinanceUSUserStreamStampsItsOwnVenueAndNotBinance()
         {
             var brokerage = TradingInstance(new BinanceUSBrokerage());
-            SetApiClient(brokerage, new StubApiClient(() => new List<Holding>()));
 
-            brokerage.GetAccountHoldings();
+            brokerage.OnUserMessage(AccountPositionMessage());
 
-            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.BinanceUS, "positions-snapshot", out _),
-                "BinanceUS 扫过了，戳就该盖在 binanceus 上");
-            Assert.IsFalse(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out _),
-                "BinanceUS 的扫描不许给 binance 盖戳——那会让裁决器凭一次没碰过 Binance 的扫描把合约判成平的");
+            // MarketName is protected, so the venue is asserted through the stamp it produced:
+            // the key landing on binanceus IS the proof the instance used its own MarketName.
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.BinanceUS, "user-data", out _),
+                "BinanceUS 的用户流，戳就该盖在 binanceus 上");
+            Assert.IsFalse(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "user-data", out _),
+                "BinanceUS 的用户流不许给 binance 盖戳——那会让裁决器凭另一个场所的流把 binance 判成活的");
         }
 
         /// <summary>
