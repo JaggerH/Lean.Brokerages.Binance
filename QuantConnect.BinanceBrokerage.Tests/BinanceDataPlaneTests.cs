@@ -559,7 +559,9 @@ namespace QuantConnect.Brokerages.Binance.Tests
         /// The short leg borrows the BASE coin, and that pool can be far smaller than the quote
         /// side's. Reporting the larger of the two as buying power gets the short order rejected by
         /// the venue after the long leg is already on — so the account-wide number is the MINIMUM
-        /// over every asset this strategy might have to borrow, priced in the quote currency.
+        /// over every asset this strategy might have to spend, priced in the quote currency. Per
+        /// asset that capacity is own free balance PLUS the borrowable headroom: <c>maxBorrowable</c>
+        /// is what can be borrowed ON TOP of what the account already holds.
         /// </summary>
         [Test]
         public void CrossMarginAvailableIsTheSmallerOfQuoteAndBaseBorrowables()
@@ -578,8 +580,10 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 "USDT");
 
             Assert.IsTrue(BrokerageDataService.Instance.TryGetMargin(Market.Binance, out var margin));
-            Assert.AreEqual(2400m, margin.AvailableMargin,
-                "BTC 侧只能借 0.04 枚（= 2400 USDT），报 USDT 侧的 5000 会让做空腿在下单时被拒");
+            Assert.AreEqual(5400m, margin.AvailableMargin,
+                "BTC 侧 = (自有 0.05 + 可借 0.04) * 60000 = 5400，比 USDT 侧的 8000 + 5000 小；" +
+                "报大的那个会让做空腿在下单时被拒。可借额是「额外」还能借多少，自有余额同样能花，" +
+                "只报可借额会把一个握着 8000 USDT 的账户说成只能动用借来的那部分");
             Assert.AreEqual(11000m, margin.TotalEquity, "净持币按 quote 计价之和：8000 + 0.05 * 60000");
             Assert.AreEqual(1200m, margin.TotalLiability, "借出的 0.02 BTC 按 60000 折 1200");
             Assert.AreEqual(10000m, margin.MarginBalance, "MarginBalance 直接取 TotalCollateralValueInUSDT，不自己算折扣");
@@ -591,24 +595,26 @@ namespace QuantConnect.Brokerages.Binance.Tests
         }
 
         /// <summary>
-        /// The exchange has already said no borrowing is allowed on this account. Anything other
-        /// than zero here would hand the buying-power model a number the venue will refuse.
+        /// Borrowing switched off drops the borrowable term only. The account's own free balances are
+        /// still spendable, so reporting a flat zero would park a funded account; and the venue is not
+        /// asked for borrowable amounts it has already refused.
         /// </summary>
         [Test]
-        public void CrossMarginBorrowDisabledWritesZeroAvailable()
+        public void CrossMarginBorrowDisabledCountsOwnFundsOnly()
         {
             var brokerage = TradingInstance();
             AddCryptoPair(brokerage, Market.Binance, "BTC", "USDT", 60000m);
 
             brokerage.WriteCrossMarginMargin(
-                MarginAccount(false, Margin("USDT", 8000m, 0m, 0m, 8000m)),
+                MarginAccount(false, Margin("USDT", 8000m, 0m, 0m, 8000m), Margin("BTC", 0.05m, 0m, 0m, 0.05m)),
                 _ => throw new Exception("maxBorrowable must not be asked when borrowing is disabled"),
                 Prices(("USDT", 1m), ("BTC", 60000m)),
                 "USDT");
 
             Assert.IsTrue(BrokerageDataService.Instance.TryGetMargin(Market.Binance, out var margin));
-            Assert.AreEqual(0m, margin.AvailableMargin, "交易所已明说不让借了");
-            Assert.AreEqual(8000m, margin.TotalEquity, "不能借不等于没有权益——权益/负债照写");
+            Assert.AreEqual(3000m, margin.AvailableMargin,
+                "不让借不等于不能花自己的：BTC 侧自有 0.05 * 60000 = 3000，是两侧里小的那个");
+            Assert.AreEqual(11000m, margin.TotalEquity, "权益/负债照写");
         }
 
         /// <summary>
@@ -686,6 +692,72 @@ namespace QuantConnect.Brokerages.Binance.Tests
             Assert.IsTrue(BrokerageDataService.Instance.TryGetMargin(Market.BinanceUS, out _));
             Assert.IsFalse(BrokerageDataService.Instance.TryGetMargin(Market.Binance, out _),
                 "BinanceUS 的可用保证金不许填到 binance 的槽位里");
+        }
+
+        /// <summary>
+        /// A cross-margin account routinely holds a coin this strategy never subscribed to — a BNB
+        /// fee balance, residue from a pair that was dropped. Nothing in <c>Securities</c> can price
+        /// it, so with the subscribed price as the only source that one row blocks EVERY margin write
+        /// for the rest of the run, silently. The public ticker is the second link in the chain; the
+        /// write-nothing policy stays for the case where even that has no price.
+        /// </summary>
+        [Test]
+        public void CrossMarginPricesHeldButUnsubscribedAssetFromTheTicker()
+        {
+            var brokerage = TradingInstance();
+            AddCryptoPair(brokerage, Market.Binance, "BTC", "USDT", 60000m);
+
+            // BNB is held but has no subscribed security: only the ticker can price it.
+            var account = MarginAccount(true,
+                Margin("USDT", 8000m, 0m, 0m, 8000m),
+                Margin("BTC", 0.05m, 0m, 0.02m, 0.05m),
+                Margin("BNB", 2m, 0m, 0m, 2m));
+            var borrowable = Borrowable(("USDT", 5000m), ("BTC", 0.04m));
+
+            brokerage.WriteCrossMarginMargin(
+                account,
+                borrowable,
+                asset => brokerage.PriceInQuote(asset, "USDT", _ => null),
+                "USDT");
+
+            Assert.IsFalse(BrokerageDataService.Instance.TryGetMargin(Market.Binance, out _),
+                "连公开行情都问不到价的持仓，宁可不写——写出来的权益会少一截，而读者分不出来");
+
+            brokerage.WriteCrossMarginMargin(
+                account,
+                borrowable,
+                asset => brokerage.PriceInQuote(asset, "USDT", symbol => symbol == "BNBUSDT"
+                    ? new Messages.PriceTicker { Symbol = symbol, Price = 500m }
+                    : null),
+                "USDT");
+
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetMargin(Market.Binance, out var margin),
+                "公开行情能补上没订阅的币，margin 就不该被一个手续费余额永久卡死");
+            Assert.AreEqual(12000m, margin.TotalEquity, "8000 + 0.05 * 60000 + 2 * 500");
+            Assert.AreEqual(5400m, margin.AvailableMargin,
+                "BNB 不在交易对里，只进权益换算，不进可用额取小的集合");
+        }
+
+        /// <summary>
+        /// The chain in order: subscribed price first, ticker only when that is missing or zero, and
+        /// the quote currency itself never asks anyone.
+        /// </summary>
+        [Test]
+        public void CrossMarginPriceChainPrefersTheSubscribedSecurity()
+        {
+            var brokerage = TradingInstance();
+            AddCryptoPair(brokerage, Market.Binance, "BTC", "USDT", 60000m);
+            AddCryptoPair(brokerage, Market.Binance, "ETH", "USDT", 0m);
+
+            Assert.AreEqual(1m, brokerage.PriceInQuote("USDT", "USDT", _ => throw new Exception("must not be asked")),
+                "quote 自己就是 1，不该为它打一次行情");
+            Assert.AreEqual(60000m, brokerage.PriceInQuote("BTC", "USDT", _ => throw new Exception("must not be asked")),
+                "订阅证券有价就用它——行情是回落，不是首选");
+            Assert.AreEqual(3000m, brokerage.PriceInQuote("ETH", "USDT",
+                symbol => new Messages.PriceTicker { Symbol = symbol, Price = 3000m }),
+                "订阅了但还没有价（刚启动、没收到行情）同样要回落，否则第一轮扫描必然写不出 margin");
+            Assert.AreEqual(0m, brokerage.PriceInQuote("BNB", "USDT", _ => throw new Exception("ticker down")),
+                "行情端点自己炸了也只是「没有价」，不能把整轮扫描掀了");
         }
 
         /// <summary>

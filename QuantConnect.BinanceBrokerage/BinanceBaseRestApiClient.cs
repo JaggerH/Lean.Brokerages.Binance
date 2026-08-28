@@ -903,6 +903,33 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// Last traded price of ONE market (<c>/ticker/price?symbol=</c>, unsigned, request weight 2),
+        /// or null when the venue has no such market or would not answer.
+        /// </summary>
+        /// <remarks>
+        /// Null rather than a throw, because the common caller asks about a pair that may simply not
+        /// be listed (a fee-balance coin with no market against the account's quote currency) — and
+        /// for the caller a transport failure has the identical consequence: no price, so nothing is
+        /// written. The reason is logged here so the two are still distinguishable in the log.
+        /// <see cref="GetTickers"/> asks for the whole board instead; this one is for the case where
+        /// a single asset needs pricing and pulling ~3000 rows every minute would be the wasteful way.
+        /// </remarks>
+        public virtual PriceTicker GetTicker(string brokerageSymbol)
+        {
+            var request = new RestRequest($"{GetBaseDataEndpoint()}/ticker/price?symbol={brokerageSymbol}", Method.GET);
+
+            var response = ExecuteRestRequest(request);
+            if (response.StatusCode != HttpStatusCode.OK)
+            {
+                Log.Trace($"BinanceBaseRestApiClient.GetTicker({brokerageSymbol}): [{(int)response.StatusCode}] " +
+                    $"{response.StatusDescription}, Content: {response.Content}");
+                return null;
+            }
+
+            return JsonConvert.DeserializeObject<PriceTicker>(response.Content);
+        }
+
+        /// <summary>
         /// Start user data stream
         /// </summary>
         public virtual string CreateListenKey()

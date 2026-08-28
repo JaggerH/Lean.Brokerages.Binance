@@ -383,15 +383,32 @@ namespace QuantConnect.Brokerages.Binance
         };
 
         /// <summary>
+        /// Standing conditions of the margin write that are logged once per run rather than once per
+        /// 60s sweep: an asset nothing can price, the account-wide asset set, and borrowing being
+        /// switched off. Guarded by <see cref="_marginLogLock"/> — the setup thread and the timer
+        /// thread both reach them.
+        /// </summary>
+        private readonly HashSet<string> _unpricedAssetsLogged = new(StringComparer.Ordinal);
+        private string _loggedNeededAssets;
+        private bool _borrowDisabledLogged;
+        private readonly object _marginLogLock = new();
+
+        /// <summary>
         /// Writes this cross-margin account's buying power into the data plane's margin slot, in the
         /// account's quote currency.
         /// </summary>
         /// <remarks>
         /// <para>
-        /// <c>AvailableMargin</c> is the MINIMUM borrowable amount across the quote currency and every
+        /// <c>AvailableMargin</c> is the MINIMUM spendable capacity across the quote currency and every
         /// base currency this strategy trades here, each priced in the quote currency. A short leg
         /// borrows the base coin, whose lending pool can be far smaller than the quote side's;
         /// reporting the larger number gets the short order rejected after the long leg is already on.
+        /// </para>
+        /// <para>
+        /// Per asset, capacity is <c>(Free + maxBorrowable.amount) * price</c>: <c>maxBorrowable</c> is
+        /// ADDITIONAL borrowing headroom, so leaving out the free balance would report an account that
+        /// owns 8000 USDT outright as able to spend only what it can borrow on top. With
+        /// <c>borrowEnabled == false</c> the headroom term is dropped and own funds still count.
         /// </para>
         /// <para>
         /// Binance reports no per-account margin RATES, so <c>MaintenanceMarginRate</c> carries
@@ -424,47 +441,63 @@ namespace QuantConnect.Brokerages.Binance
                 return;
             }
 
-            var available = 0m;
-            if (account.BorrowEnabled)
+            // The quote currency is always in the set: the long leg spends it, and it is the one asset
+            // that is needed even before any pair is subscribed.
+            var needed = new HashSet<string>(StringComparer.Ordinal) { quote };
+            foreach (var security in VenueCryptoSecurities())
             {
-                // The quote currency is always in the set: the long leg borrows it, and it is the one
-                // asset that is needed even before any pair is subscribed.
-                var needed = new HashSet<string>(StringComparer.Ordinal) { quote };
-                foreach (var security in VenueCryptoSecurities())
+                needed.Add(security.BaseCurrency.Symbol);
+            }
+            LogNeededAssetsOnce(needed, quote);
+
+            if (!account.BorrowEnabled && !_borrowDisabledLogged)
+            {
+                // Once, not every 60s: this is a standing property of the account, and repeating it
+                // every minute buries the errors that are actual events.
+                Log.Trace($"BinanceBrokerage.WriteCrossMarginMargin(): {MarketName} borrowing is disabled on this account, " +
+                    "available margin counts own free balances only");
+                _borrowDisabledLogged = true;
+            }
+            _borrowDisabledLogged &= !account.BorrowEnabled;
+
+            // Free per asset off the SAME payload the balances came from. A missing row means the
+            // account holds none of it, which is a real zero rather than an unknown.
+            var freeByAsset = new Dictionary<string, decimal>(StringComparer.Ordinal);
+            foreach (var entry in account.Balances)
+            {
+                freeByAsset[entry.Asset] = entry.Free;
+            }
+
+            var available = 0m;
+            var first = true;
+            foreach (var asset in needed)
+            {
+                var price = priceInQuote(asset);
+                if (price <= 0)
                 {
-                    needed.Add(security.BaseCurrency.Symbol);
+                    Log.Trace($"BinanceBrokerage.WriteCrossMarginMargin(): {MarketName} no {quote} price for {asset}, margin not written");
+                    return;
                 }
 
-                var first = true;
-                foreach (var asset in needed)
+                freeByAsset.TryGetValue(asset, out var free);
+                var headroom = 0m;
+                if (account.BorrowEnabled)
                 {
-                    var price = priceInQuote(asset);
-                    if (price <= 0)
-                    {
-                        Log.Trace($"BinanceBrokerage.WriteCrossMarginMargin(): {MarketName} no {quote} price for {asset}, margin not written");
-                        return;
-                    }
-
                     var borrowable = maxBorrowable(asset);
                     if (borrowable == null)
                     {
                         Log.Error($"BinanceBrokerage.WriteCrossMarginMargin(): {MarketName} empty maxBorrowable reply for {asset}, margin not written");
                         return;
                     }
-
-                    var inQuote = borrowable.Amount * price;
-                    if (first || inQuote < available)
-                    {
-                        available = inQuote;
-                        first = false;
-                    }
+                    headroom = borrowable.Amount;
                 }
-            }
-            else
-            {
-                // The exchange has already said no: anything but zero here is buying power the venue
-                // will refuse to honour.
-                Log.Trace($"BinanceBrokerage.WriteCrossMarginMargin(): {MarketName} borrowing disabled on this account, available margin reported as 0");
+
+                var capacity = (free + headroom) * price;
+                if (first || capacity < available)
+                {
+                    available = capacity;
+                    first = false;
+                }
             }
 
             var equity = 0m;
@@ -544,8 +577,22 @@ namespace QuantConnect.Brokerages.Binance
             return quotes[0].Key;
         }
 
-        /// <summary>Price of one unit of <paramref name="asset"/> in <paramref name="quote"/>; 0 when unknown.</summary>
-        private decimal PriceInQuote(string asset, string quote)
+        /// <summary>
+        /// Price of one unit of <paramref name="asset"/> in <paramref name="quote"/>; 0 when unknown.
+        /// </summary>
+        /// <remarks>
+        /// Three links, in order: the subscribed security's own price, then the venue's public ticker,
+        /// then nothing. The second link is not a nicety — a cross-margin account routinely holds coins
+        /// this strategy never subscribed to (a BNB fee balance, residue from a pair that was dropped),
+        /// and those cannot be priced from <c>Securities</c> at all. Without the fallback one such coin
+        /// would block every margin write for the rest of the run, quietly, at Trace level.
+        /// A still-unpriced asset is reported ONCE per asset per run: it is a standing condition, and
+        /// repeating it every 60 seconds would bury the events worth reading.
+        /// </remarks>
+        /// <param name="asset">Asset to price.</param>
+        /// <param name="quote">Currency to price it in.</param>
+        /// <param name="ticker">Public ticker read, by Binance symbol; null reply means "no price".</param>
+        internal decimal PriceInQuote(string asset, string quote, Func<string, Messages.PriceTicker> ticker)
         {
             if (string.Equals(asset, quote, StringComparison.Ordinal))
             {
@@ -556,7 +603,62 @@ namespace QuantConnect.Brokerages.Binance
                 string.Equals(s.BaseCurrency.Symbol, asset, StringComparison.Ordinal) &&
                 string.Equals(s.QuoteCurrency.Symbol, quote, StringComparison.Ordinal));
 
-            return security?.Price ?? 0m;
+            if (security != null && security.Price > 0)
+            {
+                return security.Price;
+            }
+
+            var brokerageSymbol = $"{asset}{quote}";
+            try
+            {
+                var price = ticker(brokerageSymbol)?.Price ?? 0m;
+                if (price > 0)
+                {
+                    return price;
+                }
+            }
+            catch (Exception exception)
+            {
+                LogUnpricedOnce(asset, quote, exception.Message);
+                return 0m;
+            }
+
+            LogUnpricedOnce(asset, quote, $"{brokerageSymbol} has no price");
+            return 0m;
+        }
+
+        private void LogUnpricedOnce(string asset, string quote, string reason)
+        {
+            lock (_marginLogLock)
+            {
+                if (!_unpricedAssetsLogged.Add(asset))
+                {
+                    return;
+                }
+            }
+
+            Log.Error($"BinanceBrokerage.PriceInQuote(): {MarketName} cannot price {asset} in {quote} ({reason}); " +
+                "the margin slot stays unwritten while this account holds it");
+        }
+
+        /// <summary>
+        /// Says which assets the account-wide capacity is a minimum over, once per distinct set: a
+        /// reader looking at one number has no other way to know an unexpected pair dragged it down.
+        /// </summary>
+        private void LogNeededAssetsOnce(HashSet<string> needed, string quote)
+        {
+            var line = string.Join(", ", needed.OrderBy(asset => asset, StringComparer.Ordinal));
+            lock (_marginLogLock)
+            {
+                if (_loggedNeededAssets == line)
+                {
+                    return;
+                }
+                _loggedNeededAssets = line;
+            }
+
+            Log.Trace($"BinanceBrokerage.WriteCrossMarginMargin(): {MarketName} available margin is the minimum over " +
+                $"[{line}], quoted in {quote}");
         }
 
         /// <summary>
@@ -593,7 +695,11 @@ namespace QuantConnect.Brokerages.Binance
                         return;
                     }
 
-                    WriteCrossMarginMargin(account, crossMargin.GetMaxBorrowable, asset => PriceInQuote(asset, quote), quote);
+                    WriteCrossMarginMargin(
+                        account,
+                        crossMargin.GetMaxBorrowable,
+                        asset => PriceInQuote(asset, quote, crossMargin.GetTicker),
+                        quote);
                 });
         }
 
