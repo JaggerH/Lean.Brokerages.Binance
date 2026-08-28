@@ -172,6 +172,32 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         private BinanceConnectionMode _connectionMode;
 
+        /// <summary>
+        /// The data-plane channel this instance's listen-key probe reports into, or <c>null</c> when
+        /// the instance has no such probe.
+        /// </summary>
+        /// <remarks>
+        /// The channel name carries an implied staleness threshold (the adjudicator allows 2x the
+        /// probe's interval), so one name cannot cover modes whose intervals differ by 47x:
+        /// <list type="bullet">
+        ///   <item><see cref="BinanceConnectionMode.CrossMarginToken"/> re-creates the token every
+        ///   23.5 hours, so it reports into <c>listen-key-daily</c>. Reporting it as
+        ///   <c>listen-key</c> would breach the 30-minute channel's threshold within the hour and
+        ///   alarm continuously on a perfectly healthy connection.</item>
+        ///   <item><see cref="BinanceConnectionMode.WsApiSignature"/> has no listen key at all — it
+        ///   signs each request instead — so it reports nothing. The tempting alternative, one stamp
+        ///   on <c>WebSocket.Open</c>, is worse than silence: that timestamp goes stale and stays
+        ///   stale forever, a permanent false alarm. With no stamp the adjudicator says "没验到"
+        ///   for this venue, which is the true state. A ws-level probe for this mode is future work.</item>
+        /// </list>
+        /// </remarks>
+        private string ListenKeyChannel => _connectionMode switch
+        {
+            BinanceConnectionMode.CrossMarginToken => "listen-key-daily",
+            BinanceConnectionMode.WsApiSignature => null,
+            _ => "listen-key"
+        };
+
         private string _listenKey;
         /// <summary>
         /// Listen key for authenticating Binance user data stream websocket sessions
@@ -891,12 +917,13 @@ namespace QuantConnect.Brokerages.Binance
                         ListenKey = apiClient.CreateListenKey();
                         _keepAliveTimer.Elapsed += (s, e) =>
                         {
-                            if (apiClient.SessionKeepAlive())
+                            if (apiClient.SessionKeepAlive() && ListenKeyChannel != null)
                             {
                                 // The only periodic liveness probe this venue has: the user stream
                                 // pushes nothing while the account is quiet, so silence there is not
-                                // death. The adjudicator's threshold for this channel is 2x the timer.
-                                BrokerageDataService.Instance.RecordChannelHeartbeat(MarketName, "listen-key");
+                                // death. The adjudicator's threshold for a channel is 2x its timer,
+                                // which is why the channel name has to follow the mode's interval.
+                                BrokerageDataService.Instance.RecordChannelHeartbeat(MarketName, ListenKeyChannel);
                             }
                             // Use for BinanceCrossMargin because it uses the same endpoint as spot trading but still requires a listen key for user data stream
                             if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
@@ -927,7 +954,11 @@ namespace QuantConnect.Brokerages.Binance
             {
                 // The socket just opened on a fresh listen key — that is a probe result too, and it
                 // is the first one: without it the channel looks dead until the first keep-alive fires.
-                BrokerageDataService.Instance.RecordChannelHeartbeat(MarketName, "listen-key");
+                // Null in WsApiSignature mode, where there is no listen key to probe: see ListenKeyChannel.
+                if (ListenKeyChannel != null)
+                {
+                    BrokerageDataService.Instance.RecordChannelHeartbeat(MarketName, ListenKeyChannel);
+                }
                 _keepAliveTimer.Start();
                 if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
                 {

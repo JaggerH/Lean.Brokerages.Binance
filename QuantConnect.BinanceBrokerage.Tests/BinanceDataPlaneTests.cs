@@ -20,6 +20,7 @@ using System.Reflection;
 using Moq;
 using Newtonsoft.Json;
 using NUnit.Framework;
+using QuantConnect.Brokerages.Binance.Enums;
 using QuantConnect.Interfaces;
 using QuantConnect.Orders;
 using QuantConnect.Securities;
@@ -155,6 +156,33 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 "BinanceUS 扫过了，戳就该盖在 binanceus 上");
             Assert.IsFalse(BrokerageDataService.Instance.TryGetChannelHeartbeat(Market.Binance, "positions-snapshot", out _),
                 "BinanceUS 的扫描不许给 binance 盖戳——那会让裁决器凭一次没碰过 Binance 的扫描把合约判成平的");
+        }
+
+        /// <summary>
+        /// The listen-key channel name has to follow the connection mode, because the name carries
+        /// an implied staleness threshold (2x the probe interval) and the modes' intervals differ by
+        /// 47x. What this pins is the mapping only — the two call sites that consume it live inside
+        /// lambdas registered by <c>SetJobInit</c>, which needs credentials and a live websocket, so
+        /// no offline construction in this project can reach them. Those stay review-verified.
+        /// </summary>
+        [TestCase(BinanceConnectionMode.StandardListenKey, "listen-key")]
+        [TestCase(BinanceConnectionMode.CrossMarginToken, "listen-key-daily")]
+        [TestCase(BinanceConnectionMode.WsApiSignature, null)]
+        public void ListenKeyChannelFollowsConnectionMode(BinanceConnectionMode mode, string expected)
+        {
+            var brokerage = new BinanceBrokerage();
+            typeof(BinanceBrokerage)
+                .GetField("_connectionMode", BindingFlags.Instance | BindingFlags.NonPublic)
+                .SetValue(brokerage, mode);
+
+            var channel = typeof(BinanceBrokerage)
+                .GetProperty("ListenKeyChannel", BindingFlags.Instance | BindingFlags.NonPublic)
+                .GetValue(brokerage);
+
+            Assert.AreEqual(expected, channel,
+                "CrossMargin 每 23.5 小时才续一次，报成 30 分钟的 listen-key 一小时内就会超阈值狂报警；" +
+                "WsApiSignature 根本没有 listenKey 探针，盖一次戳就是一个永远不再更新的假活信号——" +
+                "不盖戳让裁决器如实说「没验到」");
         }
 
         [Test]
