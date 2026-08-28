@@ -891,12 +891,52 @@ namespace QuantConnect.Brokerages.Binance
             if (IsConnected)
                 return;
 
+            // Trading rules come from the exchange, not from the csv snapshot - before any
+            // Security is constructed (BrokerageSetupHandler connects first, initializes after).
+            SyncSymbolProperties();
+
             // cannot reach this code if rest api client is not created
             // WebSocket is  responsible for Binance UserData stream only
             // as a result we don't need to connect user data stream if BinanceBrokerage is used as DQH only
             // or until Algorithm is actually initialized
             ListenKey = ApiClient.CreateListenKey();
             Connect(ApiClient.SessionId);
+        }
+
+        /// <summary>
+        /// FORK: pulls this venue's exchangeInfo from the host the client trades against and writes
+        /// every row into the in-memory <see cref="SymbolPropertiesDatabase"/> (rows the csv lacks are
+        /// created). Live runs therefore never depend on the csv being current for this venue; the
+        /// csv is the backtest snapshot. Mechanism and invariants: <see cref="VenueSymbolPropertiesSync"/>.
+        /// </summary>
+        /// <remarks>
+        /// Fetch failure is reported at Error and trading continues on the csv - "could not fetch" is
+        /// not "nothing to correct", so it must not pass silently. Never throws: a public endpoint
+        /// hiccup must not turn into a failed Connect.
+        /// </remarks>
+        private void SyncSymbolProperties()
+        {
+            try
+            {
+                var info = ApiClient.GetExchangeInfo();
+                if (info?.Symbols == null || info.Symbols.Length == 0)
+                {
+                    Log.Error($"{GetType().Name}.SyncSymbolProperties(): could not fetch exchangeInfo - " +
+                              "trading rules were NOT synced from the exchange this run; " +
+                              "symbol-properties-database.csv values are in force and may not match this environment.");
+                    return;
+                }
+
+                var rows = GetSupportedSecurityType() == SecurityType.CryptoFuture
+                    ? BinanceExchangeInfoParser.ParseFutures(MarketName, info)
+                    : BinanceExchangeInfoParser.ParseSpot(MarketName, info);
+                VenueSymbolPropertiesSync.Apply($"{MarketName}/{GetType().Name}", rows);
+            }
+            catch (Exception exception)
+            {
+                Log.Error($"{GetType().Name}.SyncSymbolProperties(): {exception.Message} - " +
+                          "trading rules were NOT synced from the exchange this run.");
+            }
         }
 
         /// <summary>

@@ -61,6 +61,9 @@ namespace QuantConnect.Brokerages.Binance
         /// <remarks>Depends on SPOT,MARGIN, Futures trading</remarks>
         protected override string ApiPrefix => _prefix;
 
+        /// <summary>USD-M: /fapi/v1/exchangeInfo; COIN-M inherits with its own prefix (/dapi/v1).</summary>
+        protected override string ExchangeInfoEndpoint => $"{ApiPrefix}/exchangeInfo";
+
         /// <summary>
         /// The websocket prefix
         /// </summary>

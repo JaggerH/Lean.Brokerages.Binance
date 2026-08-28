@@ -865,6 +865,30 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// FORK: exchangeInfo endpoint of this client's API family. Spot / margin read /api/v3;
+        /// the futures clients override with their own prefix.
+        /// </summary>
+        protected virtual string ExchangeInfoEndpoint => "/api/v3/exchangeInfo";
+
+        /// <summary>
+        /// FORK: trading rules of every symbol, from the SAME host this client trades against.
+        /// That is the point: production and testnet publish different rules, and the csv can only
+        /// hold one of them. Returns null when the venue could not be reached.
+        /// </summary>
+        public Messages.ExchangeInfo GetExchangeInfo()
+        {
+            var request = new RestRequest(ExchangeInfoEndpoint, Method.GET);
+            var response = ExecuteRestRequest(request);
+            if (response.StatusCode != HttpStatusCode.OK || string.IsNullOrEmpty(response.Content))
+            {
+                Log.Error($"BinanceBaseRestApiClient.GetExchangeInfo(): [{(int)response.StatusCode}] " +
+                          $"{response.StatusDescription} {response.ErrorMessage} ({ExchangeInfoEndpoint})");
+                return null;
+            }
+            return JsonConvert.DeserializeObject<Messages.ExchangeInfo>(response.Content);
+        }
+
+        /// <summary>
         /// Stops the session
         /// </summary>
         public virtual void StopSession()
