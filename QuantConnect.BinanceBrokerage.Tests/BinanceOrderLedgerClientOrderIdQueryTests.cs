@@ -16,6 +16,7 @@
 using System;
 using System.Net;
 using NUnit.Framework;
+using QuantConnect.Brokerages.Binance.Enums;
 using QuantConnect.Interfaces;
 using QuantConnect.Orders.Ledger;
 using QuantConnect.Securities;
@@ -311,6 +312,26 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
             Assert.AreEqual(ClientOrderIdQueryOutcome.QueryFailed, result.Outcome);
             Assert.IsNotNull(result.FailureReason);
+        }
+
+        [Test]
+        public void QueryByClientOrderId_CrossMargin_RefusesToAnswerNotFound()
+        {
+            // The margin interface (/sapi/v1/margin/order) has no local doc mirror, so none of the
+            // NotFound rules are verified there - and NotFound is the one answer the ledger writes
+            // as an irreversible Dead. On that interface the query must degrade to QueryFailed
+            // before it ever reaches the REST client.
+            var brokerage = new BinanceBrokerage();
+            var field = typeof(BinanceBrokerage).GetField("_connectionMode",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            Assert.IsNotNull(field, "_connectionMode moved - the cross-margin guard reads it");
+            field.SetValue(brokerage, BinanceConnectionMode.CrossMarginToken);
+            var symbol = Symbol.Create("BTCUSDT", SecurityType.Crypto, Market.Binance);
+
+            var result = ((IClientOrderIdQuery)brokerage).QueryByClientOrderId(symbol, "712345678901234567");
+
+            Assert.AreEqual(ClientOrderIdQueryOutcome.QueryFailed, result.Outcome);
+            Assert.IsTrue(result.FailureReason.Contains("margin"), result.FailureReason);
         }
 
         [TestCase(null)]

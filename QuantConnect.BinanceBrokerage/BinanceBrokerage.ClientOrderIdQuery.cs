@@ -14,6 +14,7 @@
 */
 
 using System;
+using QuantConnect.Brokerages.Binance.Enums;
 using QuantConnect.Interfaces;
 using QuantConnect.Logging;
 using QuantConnect.Orders.Ledger;
@@ -44,6 +45,20 @@ namespace QuantConnect.Brokerages.Binance
             if (string.IsNullOrEmpty(clientOrderId))
             {
                 return ClientOrderIdQueryResult.QueryFailed("clientOrderId must not be null or empty");
+            }
+
+            if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
+            {
+                // Cross margin routes this query to GET /sapi/v1/margin/order, and every NotFound
+                // rule the base client applies (-2013, -2026, the 3-day / 90-day retention bounds)
+                // was verified against the spot and futures interfaces only - there is no local
+                // mirror of the margin interface to check them against. NotFound is the one answer
+                // the ledger turns into an irreversible Dead, so on the unverified interface the
+                // query refuses to give it: QueryFailed keeps the intent alive and alarming, which
+                // is the conservative direction. Lift this only after docs/api gains the margin
+                // order endpoint and the three rules above are re-checked against it.
+                return ClientOrderIdQueryResult.QueryFailed(
+                    "cross-margin order lookup (/sapi/v1/margin/order) has no verified NotFound semantics; refusing to answer NotFound on it");
             }
 
             try
