@@ -1390,7 +1390,8 @@ namespace QuantConnect.Brokerages.Binance
             }
 
             var enumerator = _aggregator.Add(dataConfig, newDataAvailableHandler);
-            if (SubscriptionManagers.TryGetValue(dataConfig.TickType, out var subscriptionManager))
+            var subscriptionManager = ResolveSubscriptionManager(dataConfig);
+            if (subscriptionManager != null)
             {
                 subscriptionManager.Subscribe(dataConfig);
             }
@@ -1404,12 +1405,17 @@ namespace QuantConnect.Brokerages.Binance
         /// <param name="dataConfig">Subscription config to be removed</param>
         public void Unsubscribe(SubscriptionDataConfig dataConfig)
         {
-            if (SubscriptionManagers.TryGetValue(dataConfig.TickType, out var subscriptionManager))
+            var subscriptionManager = ResolveSubscriptionManager(dataConfig);
+            if (subscriptionManager != null)
             {
                 subscriptionManager.Unsubscribe(dataConfig);
             }
             _aggregator.Remove(dataConfig);
         }
+
+        /// <summary>The manager that carries this config; by tick type alone unless a subclass splits by product.</summary>
+        protected virtual DataQueueHandlerSubscriptionManager ResolveSubscriptionManager(SubscriptionDataConfig dataConfig) =>
+            SubscriptionManagers.TryGetValue(dataConfig.TickType, out var manager) ? manager : null;
 
         /// <summary>
         /// Checks if this brokerage supports the specified symbol

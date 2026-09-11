@@ -68,6 +68,7 @@ public static class BinanceExtensions
             Id = execution.OrderId,
             ClientOrderId = execution.ClientOrderId,
             Symbol = execution.Symbol,
+            SecurityType = execution.SecurityType,
             Price = execution.Price,
             // Spot sends stop price as "P"; Futures sends it as "sp"
             StopPrice = execution.StopPrice != 0 ? execution.StopPrice : execution.FuturesStopPrice,

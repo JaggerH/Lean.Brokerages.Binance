@@ -1,0 +1,75 @@
+/*
+ * QUANTCONNECT.COM - Democratizing Finance, Empowering Individuals.
+ * Lean Algorithmic Trading Engine v2.0. Copyright 2014 QuantConnect Corporation.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+using Newtonsoft.Json.Linq;
+using NUnit.Framework;
+using NUnit.Framework.Legacy;
+using QuantConnect.Brokerages.Binance;
+using QuantConnect.Brokerages.Binance.Extensions;
+
+namespace QuantConnect.Tests.Brokerages.Binance
+{
+    [TestFixture]
+    public class BinancePortfolioMarginBrokerageTests
+    {
+        [Test]
+        public void CarriesBothProductsOnTheOneMarketKey()
+        {
+            // The full constructor runs Initialize (symbol mapper, stream managers); nothing connects
+            // until Subscribe, so empty hosts and a null algorithm keep this off the network.
+            using var brokerage = new BinancePortfolioMarginBrokerage("", "", "", "", "", "", "", "", null, null, null);
+            CollectionAssert.AreEquivalent(new[] { SecurityType.Crypto, SecurityType.CryptoFuture }, brokerage.ProductsForTest);
+            Assert.IsTrue(brokerage.CanSubscribeForTest(Symbol.Create("BTCUSDT", SecurityType.Crypto, Market.Binance)));
+            Assert.IsTrue(brokerage.CanSubscribeForTest(Symbol.Create("BTCUSDT", SecurityType.CryptoFuture, Market.Binance)));
+            Assert.IsFalse(brokerage.CanSubscribeForTest(Symbol.Create("BTCUSDT", SecurityType.Crypto, Market.OKX)));
+        }
+
+        [Test]
+        public void CoinMarginedReportsAreRefusedOutLoud()
+        {
+            var brokerage = new BinancePortfolioMarginBrokerage();
+            var cm = JObject.Parse("{\"e\":\"ORDER_TRADE_UPDATE\",\"fs\":\"CM\",\"o\":{\"s\":\"BTCUSD_PERP\",\"c\":\"c\",\"i\":1,\"x\":\"NEW\",\"X\":\"NEW\"}}");
+            BinanceBrokerage.TryGetExecution(cm, out var execution, out _);
+            Assert.IsFalse(brokerage.ShouldHandleForTest(execution));
+
+            var um = JObject.Parse("{\"e\":\"ORDER_TRADE_UPDATE\",\"fs\":\"UM\",\"o\":{\"s\":\"BTCUSDT\",\"c\":\"c\",\"i\":1,\"x\":\"NEW\",\"X\":\"NEW\"}}");
+            BinanceBrokerage.TryGetExecution(um, out execution, out _);
+            Assert.IsTrue(brokerage.ShouldHandleForTest(execution));
+        }
+
+        [Test]
+        public void AdoptedUmOrderKeepsItsProduct()
+        {
+            // An external UM order is adopted through MapExecutionToOpenOrder; without the product
+            // on the OpenOrder, TryCreateLeanOrder would fall back to this instance's primary
+            // product (Crypto) and file a perpetual as a spot order.
+            var um = JObject.Parse("{\"e\":\"ORDER_TRADE_UPDATE\",\"fs\":\"UM\",\"o\":{\"s\":\"BTCUSDT\",\"c\":\"c\",\"i\":1,\"x\":\"NEW\",\"X\":\"NEW\"}}");
+            Assert.IsTrue(BinanceBrokerage.TryGetExecution(um, out var execution, out _));
+            Assert.AreEqual(SecurityType.CryptoFuture, execution.MapExecutionToOpenOrder().SecurityType);
+        }
+
+        [Test]
+        public void FactoryDefaultsPointAtTheThreeProductionHosts()
+        {
+            var data = new BinancePortfolioMarginBrokerageFactory().BrokerageData;
+            Assert.AreEqual("https://papi.binance.com", data["binance-pm-api-url"]);
+            Assert.AreEqual("wss://fstream.binance.com/pm/ws", data["binance-pm-websocket-url"]);
+            Assert.AreEqual("https://api.binance.com", data["binance-spot-api-url"]);
+            Assert.AreEqual("https://fapi.binance.com", data["binance-futures-api-url"]);
+            Assert.AreEqual("wss://stream.binance.com:9443/ws", data["binance-spot-websocket-url"]);
+            Assert.AreEqual("wss://fstream.binance.com/ws", data["binance-futures-websocket-url"]);
+        }
+    }
+}
