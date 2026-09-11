@@ -13,11 +13,15 @@
  * limitations under the License.
  */
 
+using System;
+using System.Linq;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
 using QuantConnect.Brokerages.Binance;
 using QuantConnect.Brokerages.Binance.Extensions;
+using QuantConnect.Logging;
+using QuantConnect.Packets;
 
 namespace QuantConnect.Tests.Brokerages.Binance
 {
@@ -42,11 +46,37 @@ namespace QuantConnect.Tests.Brokerages.Binance
             var brokerage = new BinancePortfolioMarginBrokerage();
             var cm = JObject.Parse("{\"e\":\"ORDER_TRADE_UPDATE\",\"fs\":\"CM\",\"o\":{\"s\":\"BTCUSD_PERP\",\"c\":\"c\",\"i\":1,\"x\":\"NEW\",\"X\":\"NEW\"}}");
             BinanceBrokerage.TryGetExecution(cm, out var execution, out _);
-            Assert.IsFalse(brokerage.ShouldHandleForTest(execution));
+
+            var previous = Log.LogHandler;
+            var captured = new QueueLogHandler();
+            Log.LogHandler = captured;
+            try
+            {
+                Assert.IsFalse(brokerage.ShouldHandleForTest(execution));
+            }
+            finally
+            {
+                Log.LogHandler = previous;
+            }
+            // "Out loud": a dropped report must leave an Error naming the product and the symbol.
+            var error = captured.Logs.SingleOrDefault(entry => entry.MessageType == LogType.Error);
+            Assert.IsNotNull(error, "dropping a CM report logged no Error");
+            StringAssert.Contains("CM", error.Message);
+            StringAssert.Contains("BTCUSD_PERP", error.Message);
 
             var um = JObject.Parse("{\"e\":\"ORDER_TRADE_UPDATE\",\"fs\":\"UM\",\"o\":{\"s\":\"BTCUSDT\",\"c\":\"c\",\"i\":1,\"x\":\"NEW\",\"X\":\"NEW\"}}");
             BinanceBrokerage.TryGetExecution(um, out execution, out _);
             Assert.IsTrue(brokerage.ShouldHandleForTest(execution));
+        }
+
+        [Test]
+        public void SetJobNamesTheMissingKeys()
+        {
+            var job = new LiveNodePacket { BrokerageData = { ["binance-api-key"] = "k", ["binance-api-secret"] = "s" } };
+            var exception = Assert.Throws<ArgumentException>(() => new SyncProbe().InitFromJob(job));
+            StringAssert.Contains("binance-pm-api-url", exception.Message);
+            StringAssert.Contains("binance-futures-websocket-url", exception.Message);
+            StringAssert.DoesNotContain("binance-api-key", exception.Message);
         }
 
         [Test]
@@ -74,6 +104,7 @@ namespace QuantConnect.Tests.Brokerages.Binance
         {
             public bool Synced { get; private set; }
             protected override void SyncSymbolProperties() => Synced = true;
+            public void InitFromJob(LiveNodePacket job) => SetJobInit(job, null);
         }
 
         [Test]

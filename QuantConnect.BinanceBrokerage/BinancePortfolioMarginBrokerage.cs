@@ -52,6 +52,7 @@ namespace QuantConnect.Brokerages.Binance
 
         private Dictionary<TickType, DataQueueHandlerSubscriptionManager> _spotManagers;
         private Dictionary<TickType, DataQueueHandlerSubscriptionManager> _futuresManagers;
+        private bool _positionModeVerified;
 
         public BinancePortfolioMarginBrokerage() : base(Market.Binance)
         {
@@ -72,14 +73,31 @@ namespace QuantConnect.Brokerages.Binance
 
         protected override void SetJobInit(LiveNodePacket job, IDataAggregator aggregator)
         {
-            _spotApiUrl = job.BrokerageData["binance-spot-api-url"];
-            _spotWsUrl = job.BrokerageData["binance-spot-websocket-url"];
-            _futuresApiUrl = job.BrokerageData["binance-futures-api-url"];
-            _futuresWsUrl = job.BrokerageData["binance-futures-websocket-url"];
-            var pmWsUrl = job.BrokerageData["binance-pm-websocket-url"];
-            Initialize(pmWsUrl, pmWsUrl, job.BrokerageData["binance-pm-api-url"],
-                job.BrokerageData["binance-api-key"], job.BrokerageData["binance-api-secret"],
-                null, aggregator, job, Market.Binance);
+            var missing = new List<string>();
+            string Read(string key)
+            {
+                if (job.BrokerageData.TryGetValue(key, out var value))
+                {
+                    return value;
+                }
+                missing.Add(key);
+                return null;
+            }
+
+            _spotApiUrl = Read(BinancePortfolioMarginBrokerageFactory.SpotApiUrlKey);
+            _spotWsUrl = Read(BinancePortfolioMarginBrokerageFactory.SpotWsUrlKey);
+            _futuresApiUrl = Read(BinancePortfolioMarginBrokerageFactory.FuturesApiUrlKey);
+            _futuresWsUrl = Read(BinancePortfolioMarginBrokerageFactory.FuturesWsUrlKey);
+            var pmWsUrl = Read(BinancePortfolioMarginBrokerageFactory.PmWsUrlKey);
+            var papiUrl = Read(BinancePortfolioMarginBrokerageFactory.PmApiUrlKey);
+            var apiKey = Read("binance-api-key");
+            var apiSecret = Read("binance-api-secret");
+            if (missing.Count != 0)
+            {
+                throw new ArgumentException($"{nameof(BinancePortfolioMarginBrokerage)}: job BrokerageData is missing {string.Join(", ", missing)}");
+            }
+
+            Initialize(pmWsUrl, pmWsUrl, papiUrl, apiKey, apiSecret, null, aggregator, job, Market.Binance);
         }
 
         protected override IReadOnlyCollection<SecurityType> SupportedSecurityTypes => Products;
@@ -200,11 +218,19 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         public override void Connect()
         {
-            if (ApiClient is BinancePortfolioMarginRestApiClient client && client.IsDualSidePosition())
+            // Once only. The daily reconnect (_reconnectTimer) comes back through here, and a
+            // transient papi error inside IsDualSidePosition() would throw into a Timer callback -
+            // swallowed, user stream left closed, nothing logged. Position mode is account
+            // configuration; verifying it at startup is enough.
+            if (!_positionModeVerified && ApiClient is BinancePortfolioMarginRestApiClient client)
             {
-                throw new InvalidOperationException($"{nameof(BinancePortfolioMarginBrokerage)}: the UM position mode of this account is " +
-                    "hedge (dualSidePosition=true); this brokerage places one-way (positionSide=BOTH) orders only. " +
-                    "Switch the account to one-way position mode and restart.");
+                if (client.IsDualSidePosition())
+                {
+                    throw new InvalidOperationException($"{nameof(BinancePortfolioMarginBrokerage)}: the UM position mode of this account is " +
+                        "hedge (dualSidePosition=true); this brokerage places one-way (positionSide=BOTH) orders only. " +
+                        "Switch the account to one-way position mode and restart.");
+                }
+                _positionModeVerified = true;
             }
             // Explicit, not left to the base: touching ApiClient above forced the lazy client, which
             // opened the user stream, so base.Connect() sees IsConnected and returns before its own
