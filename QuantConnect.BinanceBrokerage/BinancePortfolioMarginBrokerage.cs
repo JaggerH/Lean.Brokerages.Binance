@@ -206,6 +206,10 @@ namespace QuantConnect.Brokerages.Binance
                     "hedge (dualSidePosition=true); this brokerage places one-way (positionSide=BOTH) orders only. " +
                     "Switch the account to one-way position mode and restart.");
             }
+            // Explicit, not left to the base: touching ApiClient above forced the lazy client, which
+            // opened the user stream, so base.Connect() sees IsConnected and returns before its own
+            // SyncSymbolProperties() call. The sync must happen before any Security is built.
+            SyncSymbolProperties();
             base.Connect();
         }
 

@@ -61,6 +61,22 @@ namespace QuantConnect.Tests.Brokerages.Binance
         }
 
         [Test]
+        public void ConnectSyncsTradingRulesEvenWhenTheBaseWouldReturnEarly()
+        {
+            // No API client (DQH-only shape): the base reports IsConnected and its Connect() returns
+            // before its own sync. The PM override must still sync — two products' rules depend on it.
+            var brokerage = new SyncProbe();
+            brokerage.Connect();
+            Assert.IsTrue(brokerage.Synced);
+        }
+
+        private sealed class SyncProbe : BinancePortfolioMarginBrokerage
+        {
+            public bool Synced { get; private set; }
+            protected override void SyncSymbolProperties() => Synced = true;
+        }
+
+        [Test]
         public void FactoryDefaultsPointAtTheThreeProductionHosts()
         {
             var data = new BinancePortfolioMarginBrokerageFactory().BrokerageData;
