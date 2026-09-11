@@ -239,6 +239,8 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
             public string RunId { get; set; } = "run-fake-current";
 
+            public string Directory { get; } = "fake-ledger-dir";
+
             public void Seed(LedgerEntry entry)
             {
                 entry.RunId ??= RunId;

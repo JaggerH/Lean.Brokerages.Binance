@@ -106,6 +106,8 @@ namespace QuantConnect.Brokerages.Binance.Tests
             /// </summary>
             public string RunId { get; set; } = "run-fake-current";
 
+            public string Directory { get; } = "fake-ledger-dir";
+
             public string RegisterIntent(Order order, string venue, OrderKeyConstraint constraint)
             {
                 var key = "FAKE" + (++_seq).ToString("D10");
