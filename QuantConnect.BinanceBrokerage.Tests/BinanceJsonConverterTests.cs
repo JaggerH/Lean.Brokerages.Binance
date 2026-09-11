@@ -870,8 +870,15 @@ namespace QuantConnect.Brokerages.Binance.Tests
             Assert.AreEqual(expectedOrderId, order.BrokerId.Single());
             Assert.That(order.Time, Is.GreaterThan(DateTime.MinValue));
 
-            // All test messages use side BUY => positive quantity
-            Assert.Greater(order.Quantity, 0);
+            // The sign follows the message's side: BUY positive, SELL negative.
+            if (string.Equals(openOrder.Side, "SELL", StringComparison.OrdinalIgnoreCase))
+            {
+                Assert.Less(order.Quantity, 0, "a SELL report must map to a negative Lean quantity");
+            }
+            else
+            {
+                Assert.Greater(order.Quantity, 0, "a BUY report must map to a positive Lean quantity");
+            }
 
             switch (openOrder.Type.ToUpperInvariant())
             {

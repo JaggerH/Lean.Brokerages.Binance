@@ -67,6 +67,26 @@ namespace QuantConnect.Tests.Brokerages.Binance
             Assert.IsFalse(um.ContainsKey("sideEffectType"));
         }
 
+        /// <summary>UM has no LIMIT_MAKER: post-only on the perp is LIMIT + GTX. Spot keeps LIMIT_MAKER.</summary>
+        [Test]
+        public void PostOnlyIsGtxOnUm_LimitMakerOnSpot()
+        {
+            var probe = new Probe();
+            var postOnly = new BinanceOrderProperties { PostOnly = true };
+
+            var um = probe.BodyFor(new LimitOrder(Perp, 0.01m, 60000m, DateTime.UtcNow, properties: postOnly));
+            Assert.AreEqual("LIMIT", um["type"]);
+            Assert.AreEqual("GTX", um["timeInForce"]);
+
+            var spot = probe.BodyFor(new LimitOrder(Spot, 0.01m, 60000m, DateTime.UtcNow, properties: postOnly));
+            Assert.AreEqual("LIMIT_MAKER", spot["type"]);
+            Assert.IsFalse(spot.ContainsKey("timeInForce"));
+
+            var plain = probe.BodyFor(new LimitOrder(Perp, 0.01m, 60000m, DateTime.UtcNow));
+            Assert.AreEqual("LIMIT", plain["type"]);
+            Assert.AreEqual("GTC", plain["timeInForce"]);
+        }
+
         [Test]
         public void ConditionalOrdersAreRefusedBeforeReachingTheWire()
         {

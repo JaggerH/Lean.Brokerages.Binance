@@ -39,7 +39,8 @@ namespace QuantConnect.Tests.Brokerages.Binance
             brokerage.WritePortfolioMarginMargin(
                 new PortfolioMarginAccount { ActualEquity = 1000m, AccountEquity = 1010m, TotalAvailableBalance = 700m,
                     AccountInitialMargin = 200m, AccountMaintMargin = 100m, UniMmr = 5.2m },
-                new[] { new PortfolioMarginBalance { Asset = "USDT", TotalWalletBalance = 900m, CrossMarginBorrowed = 50m, UmWalletBalance = -20m } });
+                new[] { new PortfolioMarginBalance { Asset = "USDT", TotalWalletBalance = 900m, CrossMarginBorrowed = 50m, UmWalletBalance = -20m } },
+                NoPrices);
 
             Assert.IsTrue(QuantConnect.Securities.UnifiedMargin.BrokerageDataService.Instance.TryGetMargin(Market.Binance, out var margin));
             Assert.AreEqual(1000m, margin.TotalEquity);
@@ -55,12 +56,61 @@ namespace QuantConnect.Tests.Brokerages.Binance
         public void MarginSlotIsNotWrittenWhenAvailableOrEquityIsMissing()
         {
             var brokerage = new BinancePortfolioMarginBrokerage();
-            brokerage.WritePortfolioMarginMargin(new PortfolioMarginAccount { ActualEquity = 1000m }, new PortfolioMarginBalance[0]);
+            brokerage.WritePortfolioMarginMargin(new PortfolioMarginAccount { ActualEquity = 1000m }, new PortfolioMarginBalance[0], NoPrices);
             Assert.IsFalse(QuantConnect.Securities.UnifiedMargin.BrokerageDataService.Instance.TryGetMargin(Market.Binance, out _));
 
-            brokerage.WritePortfolioMarginMargin(new PortfolioMarginAccount { TotalAvailableBalance = 700m }, new PortfolioMarginBalance[0]);
+            brokerage.WritePortfolioMarginMargin(new PortfolioMarginAccount { TotalAvailableBalance = 700m }, new PortfolioMarginBalance[0], NoPrices);
             Assert.IsFalse(QuantConnect.Securities.UnifiedMargin.BrokerageDataService.Instance.TryGetMargin(Market.Binance, out _));
         }
+
+        /// <summary>
+        /// Owing the base coin is the designed state of a short spot leg (AUTO_BORROW_REPAY borrows
+        /// BTC). It must be priced into the liability, not stall the write.
+        /// </summary>
+        [Test]
+        public void OwedNonUsdtAssetIsPricedIntoTheLiability()
+        {
+            var brokerage = new BinancePortfolioMarginBrokerage();
+            brokerage.WritePortfolioMarginMargin(
+                new PortfolioMarginAccount { ActualEquity = 1000m, TotalAvailableBalance = 700m },
+                new[]
+                {
+                    new PortfolioMarginBalance { Asset = "USDT", CrossMarginBorrowed = 50m },
+                    new PortfolioMarginBalance { Asset = "BTC", CrossMarginBorrowed = 0.001m }
+                },
+                asset => asset == "BTC" ? 60000m : 0m);
+
+            Assert.IsTrue(QuantConnect.Securities.UnifiedMargin.BrokerageDataService.Instance.TryGetMargin(Market.Binance, out var margin));
+            Assert.AreEqual(110m, margin.TotalLiability, "50 USDT owed plus 0.001 BTC at 60000");
+        }
+
+        /// <summary>
+        /// No price for an owed asset costs only that asset's share of the liability. Equity /
+        /// available / IM / MM are the venue's own numbers and are written regardless — a stalled
+        /// slot would size the next order off a pre-short snapshot.
+        /// </summary>
+        [Test]
+        public void UnpricedOwedAssetIsLeftOutOfTheLiability_SlotStillWritten()
+        {
+            var brokerage = new BinancePortfolioMarginBrokerage();
+            brokerage.WritePortfolioMarginMargin(
+                new PortfolioMarginAccount { ActualEquity = 1000m, TotalAvailableBalance = 700m, AccountInitialMargin = 200m },
+                new[]
+                {
+                    new PortfolioMarginBalance { Asset = "USDT", CrossMarginBorrowed = 50m },
+                    new PortfolioMarginBalance { Asset = "BTC", CrossMarginBorrowed = 0.001m }
+                },
+                NoPrices);
+
+            Assert.IsTrue(QuantConnect.Securities.UnifiedMargin.BrokerageDataService.Instance.TryGetMargin(Market.Binance, out var margin),
+                "an unpriced liability must not leave the slot stale");
+            Assert.AreEqual(700m, margin.AvailableMargin);
+            Assert.AreEqual(1000m, margin.TotalEquity);
+            Assert.AreEqual(200m, margin.InitialMarginUsed);
+            Assert.AreEqual(50m, margin.TotalLiability, "the BTC owed could not be priced and is excluded; the USDT owed stays");
+        }
+
+        private static decimal NoPrices(string asset) => 0m;
 
         [Test]
         public void CarriesBothProductsOnTheOneMarketKey()

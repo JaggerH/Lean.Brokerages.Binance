@@ -360,8 +360,10 @@ namespace QuantConnect.Brokerages.Binance
             {
                 AvailableBalance = pm.CrossMarginFree,
                 FrozenBalance = pm.CrossMarginLocked,
-                // Both wallets: the coins in cross margin plus the UM wallet and its open PnL.
-                Equity = pm.TotalWalletBalance + pm.UmUnrealizedPnl,
+                // Both wallets, NET: Amount is totalWalletBalance less the cross-margin borrow and
+                // interest, plus the UM wallet's open PnL. A borrowed short spot leg reads negative
+                // here, the same sign the cross-margin branch gets from NetAsset.
+                Equity = pm.Amount + pm.UmUnrealizedPnl,
                 Borrowed = pm.CrossMarginBorrowed,
                 UpdatedAt = now
             },
@@ -663,7 +665,7 @@ namespace QuantConnect.Brokerages.Binance
             }
 
             Log.Error($"BinanceBrokerage.PriceInQuote(): {MarketName} cannot price {asset} in {quote} ({reason}); " +
-                "the margin slot stays unwritten while this account holds it");
+                "the margin write that needs this price is skipped (cross margin) or leaves the asset out (portfolio margin) while this account holds it");
         }
 
         /// <summary>

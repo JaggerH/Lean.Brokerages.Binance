@@ -66,6 +66,14 @@ namespace QuantConnect.Brokerages.Binance
                     return;
                 }
 
+                // The venue is about to close this socket; a reconnect on the same key would be
+                // refused. Only a fresh key (Connect() creates one) brings the private stream back.
+                if (obj["e"]?.Value<string>() == "listenKeyExpired")
+                {
+                    OnListenKeyExpired();
+                    return;
+                }
+
                 // 行情专用实例不处理私有订单回报。它没有算法、没有账本、没有自己的单，唯一能做的
                 // 事就是对交易实例的单发假警报——OnFillOrder 会对每一张单发出 UnknownOwnClientOrderId
                 // （停机级）告警，真正的停机信号就淹死在里面了。判据是构造形态（是否被注入算法），
@@ -106,6 +114,31 @@ namespace QuantConnect.Brokerages.Binance
                 OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Error, -1, $"Parsing wss message failed. Data: {e.Message} Exception: {exception}"));
                 throw;
             }
+        }
+
+        /// <summary>
+        /// The user stream said <c>listenKeyExpired</c>: the keep-alive must have failed (or the key
+        /// was closed elsewhere), so the socket is torn down and reopened on a new key — the same
+        /// pair the daily restart uses. Off the receive thread, because <c>Disconnect()</c> closes the
+        /// socket that is delivering this very message. Virtual so a test can observe the decision
+        /// without a live socket.
+        /// </summary>
+        protected virtual void OnListenKeyExpired()
+        {
+            Log.Error($"BinanceBrokerage.OnUserMessage(): {MarketName} user data stream reported listenKeyExpired - " +
+                      "the keep-alive did not hold the key; reconnecting on a fresh listen key.");
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    Disconnect();
+                    Connect();
+                }
+                catch (Exception exception)
+                {
+                    Log.Error($"BinanceBrokerage.OnListenKeyExpired(): {MarketName} reconnect failed: {exception.Message}");
+                }
+            });
         }
 
         /// <summary>

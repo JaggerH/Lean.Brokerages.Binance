@@ -222,6 +222,36 @@ namespace QuantConnect.Brokerages.Binance.Tests
             Assert.IsTrue(plane.TryGetChannelHeartbeat(Market.Binance, "account-poll", out _));
         }
 
+        /// <summary>
+        /// A portfolio-margin row's equity is NET of the cross-margin borrow, like the cross-margin
+        /// branch's NetAsset: a short spot leg that borrowed 0.5 BTC and sold it holds 0 coins and
+        /// owes 0.5, so it reads -0.5, not the gross +0.5 that totalWalletBalance alone would say.
+        /// </summary>
+        [Test]
+        public void SweepWritesPortfolioMarginEquityNetOfBorrow()
+        {
+            var brokerage = TradingInstance();
+
+            brokerage.SweepAccount(
+                () => new Messages.BalanceEntry[]
+                {
+                    new Messages.PortfolioMarginBalance { Asset = "BTC", TotalWalletBalance = 0m, CrossMarginBorrowed = 0.5m, CrossMarginInterest = 0.0001m, CrossMarginFree = 0m },
+                    new Messages.PortfolioMarginBalance { Asset = "USDT", TotalWalletBalance = 1000m, CrossMarginFree = 300m, CrossMarginLocked = 100m, UmWalletBalance = 600m, UmUnrealizedPnl = -20m }
+                },
+                NoHoldings);
+
+            var plane = BrokerageDataService.Instance;
+
+            Assert.IsTrue(plane.TryGetCurrencyBalance(Market.Binance, "BTC", out var btc));
+            Assert.AreEqual(-0.5001m, btc.Equity, "borrowed short leg: 0 held minus 0.5 borrowed minus interest");
+            Assert.AreEqual(0.5m, btc.Borrowed);
+
+            Assert.IsTrue(plane.TryGetCurrencyBalance(Market.Binance, "USDT", out var usdt));
+            Assert.AreEqual(980m, usdt.Equity, "both wallets net (1000, nothing borrowed) plus the UM open PnL (-20)");
+            Assert.AreEqual(300m, usdt.AvailableBalance);
+            Assert.AreEqual(100m, usdt.FrozenBalance);
+        }
+
         [Test]
         public void SweepWritesHoldingsAsVenuePositions()
         {

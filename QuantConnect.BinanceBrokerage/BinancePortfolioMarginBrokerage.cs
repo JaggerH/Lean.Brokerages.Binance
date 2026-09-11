@@ -54,6 +54,13 @@ namespace QuantConnect.Brokerages.Binance
         private Dictionary<TickType, DataQueueHandlerSubscriptionManager> _futuresManagers;
         private bool _positionModeVerified;
 
+        /// <summary>
+        /// Owed assets that could not be priced, reported once per asset per run: a standing
+        /// condition repeated every sweep would bury the events worth reading.
+        /// </summary>
+        private readonly HashSet<string> _unpricedLiabilityLogged = new(StringComparer.Ordinal);
+        private readonly object _unpricedLiabilityLock = new();
+
         public BinancePortfolioMarginBrokerage() : base(Market.Binance)
         {
         }
@@ -273,22 +280,29 @@ namespace QuantConnect.Brokerages.Binance
                     return balances.Where(b => b.Amount != 0 || b.CrossMarginBorrowed != 0 || b.UmWalletBalance != 0).ToArray<BalanceEntry>();
                 },
                 client.GetAccountHoldings,
-                () => WritePortfolioMarginMargin(client.GetPortfolioMarginAccount(), balances));
+                () => WritePortfolioMarginMargin(client.GetPortfolioMarginAccount(), balances,
+                    asset => PriceInQuote(asset, "USDT", symbol => client.GetTicker(symbol, SecurityType.Crypto))));
         }
 
         /// <summary>
-        /// Writes the account-level margin slot from <c>/papi/v1/account</c>. Every figure is the
-        /// venue's own USD number — nothing is derived. <c>MaintenanceMarginRate</c> carries
+        /// Writes the account-level margin slot from <c>/papi/v1/account</c>. Equity / available / IM /
+        /// MM are the venue's own USD numbers — nothing is derived. <c>MaintenanceMarginRate</c> carries
         /// <c>uniMMR</c>, a LEVEL (falls toward the liquidation line), not a percentage: the same
-        /// caveat as the cross-margin write. <c>TotalLiability</c> is what the account owes:
-        /// cross-margin borrow plus any UM wallet under zero, summed per asset. Assets other than the
-        /// account currency are counted at face value only when nothing is owed in them; owing a
-        /// non-USDT asset drops the write rather than pricing it here (the composite layer then
-        /// falls back to its own estimate).
+        /// caveat as the cross-margin write. <c>TotalLiability</c> is what the account owes —
+        /// cross-margin borrow plus interest plus any UM wallet under zero, per asset — priced into
+        /// USDT through <paramref name="priceInUsdt"/>. Owing a non-USDT asset is the DESIGNED state
+        /// of a short spot leg (<c>AUTO_BORROW_REPAY</c> borrows the base coin), so it must not stall
+        /// the write: the buying-power model reads this slot with no freshness check, and a stalled
+        /// slot would size the next order off a pre-short snapshot. An owed asset that cannot be
+        /// priced (helper returns 0) is left out of <c>TotalLiability</c> and named once per run at
+        /// Error; the slot is still written, because the other figures do not depend on it.
         /// Nothing is written when <c>totalAvailableBalance</c> or <c>actualEquity</c> is absent:
         /// a fresh zero would silently close the venue.
         /// </summary>
-        internal void WritePortfolioMarginMargin(PortfolioMarginAccount account, PortfolioMarginBalance[] balances)
+        /// <param name="priceInUsdt">USDT price of an asset; 0 means "no price". Injected so the
+        /// sweep can hand in the live ticker and a test can hand in numbers.</param>
+        internal void WritePortfolioMarginMargin(PortfolioMarginAccount account, PortfolioMarginBalance[] balances,
+            Func<string, decimal> priceInUsdt)
         {
             if (account?.TotalAvailableBalance == null || account.ActualEquity == null)
             {
@@ -305,13 +319,19 @@ namespace QuantConnect.Brokerages.Binance
                 {
                     continue;
                 }
-                if (!string.Equals(row.Asset, "USDT", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(row.Asset, "USDT", StringComparison.OrdinalIgnoreCase))
                 {
-                    Log.Error($"{nameof(BinancePortfolioMarginBrokerage)}.WritePortfolioMarginMargin(): {MarketName} owes {owed} {row.Asset}; " +
-                              "liability in a non-USDT asset is not priced here, margin slot left as it was.");
-                    return;
+                    liability += owed;
+                    continue;
                 }
-                liability += owed;
+
+                var price = priceInUsdt(row.Asset);
+                if (price <= 0m)
+                {
+                    LogUnpricedLiabilityOnce(row.Asset, owed);
+                    continue;
+                }
+                liability += owed * price;
             }
 
             BrokerageDataService.Instance.UpdateMargin(MarketName, new BrokerageDataService.AccountMarginData
@@ -325,6 +345,21 @@ namespace QuantConnect.Brokerages.Binance
                 TotalLiability = liability,
                 VenueTimeUtc = account.UpdateTime > 0 ? Time.UnixMillisecondTimeStampToDateTime(account.UpdateTime) : DateTime.UtcNow
             });
+        }
+
+        private void LogUnpricedLiabilityOnce(string asset, decimal owed)
+        {
+            lock (_unpricedLiabilityLock)
+            {
+                if (!_unpricedLiabilityLogged.Add(asset))
+                {
+                    return;
+                }
+            }
+
+            Log.Error($"{nameof(BinancePortfolioMarginBrokerage)}.WritePortfolioMarginMargin(): {MarketName} owes {owed} {asset} " +
+                      "and no USDT price could be obtained; TotalLiability is written WITHOUT this asset until it prices " +
+                      "(equity / available / IM / MM are the venue's own numbers and are written as read).");
         }
 
         /// <summary>
