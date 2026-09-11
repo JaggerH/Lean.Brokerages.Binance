@@ -724,7 +724,7 @@ namespace QuantConnect.Brokerages.Binance
                         {
                             if (!priced.TryGetValue(asset, out var price))
                             {
-                                price = PriceInQuote(asset, quote, crossMargin.GetTicker);
+                                price = PriceInQuote(asset, quote, symbol => crossMargin.GetTicker(symbol));
                                 priced[asset] = price;
                             }
                             return price;

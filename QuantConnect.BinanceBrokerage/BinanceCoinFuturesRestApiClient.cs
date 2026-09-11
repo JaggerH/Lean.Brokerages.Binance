@@ -82,11 +82,7 @@ namespace QuantConnect.Brokerages.Binance
         /// <summary>
         /// Resolves the REST endpoint used to place an order
         /// </summary>
-        /// <param name="orderType">The type of order being placed.</param>
-        /// <returns>
-        /// The endpoint path used for placing the order.
-        /// </returns>
-        protected override string ResolveOrderEndpoint(OrderType orderType)
+        protected override string ResolveOrderEndpoint(Orders.Order order)
         {
             return "order";
         }

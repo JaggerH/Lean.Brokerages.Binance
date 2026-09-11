@@ -127,6 +127,12 @@ namespace QuantConnect.Brokerages.Binance
         /// </remarks>
         protected internal virtual bool AccountTradesRequireSymbol => true;
 
+        /// <summary>Account-trades endpoint for one product; the untyped shape by default.</summary>
+        protected virtual string AccountTradesEndpointFor(SecurityType? securityType) => AccountTradesEndpoint;
+
+        /// <summary>Longest account-trades window for one product; the untyped shape by default.</summary>
+        protected virtual TimeSpan MaxAccountTradesWindowFor(SecurityType? securityType) => MaxAccountTradesWindow;
+
         /// <summary>
         /// Maximum number of records Binance returns per account-trades page (spot / futures cap;
         /// cross margin caps at 500, which the paging loop discovers on its own).
@@ -219,13 +225,11 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
-        /// Resolves the REST endpoint used to place an order for the given order type.
+        /// Resolves the REST endpoint used to place / cancel the given order, relative to
+        /// <see cref="ApiPrefix"/>. Takes the whole order because one client can front several
+        /// products (Portfolio Margin routes by <see cref="Order.SecurityType"/>).
         /// </summary>
-        /// <param name="orderType">The type of order being placed.</param>
-        /// <returns>
-        /// The endpoint path used for placing the order.
-        /// </returns>
-        protected virtual string ResolveOrderEndpoint(OrderType orderType)
+        protected virtual string ResolveOrderEndpoint(Order order)
         {
             return "order";
         }
@@ -370,7 +374,7 @@ namespace QuantConnect.Brokerages.Binance
             var body = CreateOrderBody(order);
             ApplyClientOrderId(body, order.Type, clientOrderId);
 
-            var request = new RestRequest($"{ApiPrefix}/{ResolveOrderEndpoint(order.Type)}", Method.POST);
+            var request = new RestRequest($"{ApiPrefix}/{ResolveOrderEndpoint(order)}", Method.POST);
 
             var response = ExecuteRestRequestWithSignature(request, body);
             if (response.StatusCode == HttpStatusCode.OK)
@@ -623,7 +627,7 @@ namespace QuantConnect.Brokerages.Binance
             var success = new List<bool>();
             foreach (var body in CreateCancelOrderBody(order))
             {
-                var request = new RestRequest($"{ApiPrefix}/{ResolveOrderEndpoint(order.Type)}", Method.DELETE);
+                var request = new RestRequest($"{ApiPrefix}/{ResolveOrderEndpoint(order)}", Method.DELETE);
 
                 var response = ExecuteRestRequestWithSignature(request, body);
                 success.Add(response.StatusCode == HttpStatusCode.OK);
@@ -656,7 +660,7 @@ namespace QuantConnect.Brokerages.Binance
             var startMs = (long)Time.DateTimeToUnixTimeStamp(request.StartTimeUtc) * 1000;
             var endMs = (long)Time.DateTimeToUnixTimeStamp(request.EndTimeUtc) * 1000;
 
-            var endpoint = $"{GetBaseDataEndpoint()}/klines?symbol={symbol}&interval={resolution}&limit=1000";
+            var endpoint = $"{GetBaseDataEndpoint(request.Symbol.SecurityType)}/klines?symbol={symbol}&interval={resolution}&limit=1000";
             if (_restClient?.BaseUrl?.Host.Equals("testnet.binance.vision") == true)
             {
                 // we always use the global endpoint for history requests, as not binance testnet available
@@ -727,12 +731,12 @@ namespace QuantConnect.Brokerages.Binance
         /// <param name="startTimeUtc">Window start (inclusive)</param>
         /// <param name="endTimeUtc">Window end (inclusive)</param>
         /// <returns>Fills ordered by time; empty when there were none in the window</returns>
-        public virtual List<Messages.AccountTrade> GetAccountTrades(string brokerageSymbol, DateTime startTimeUtc, DateTime endTimeUtc)
+        public virtual List<Messages.AccountTrade> GetAccountTrades(string brokerageSymbol, DateTime startTimeUtc, DateTime endTimeUtc, SecurityType? securityType = null)
         {
             if (string.IsNullOrEmpty(brokerageSymbol) && AccountTradesRequireSymbol)
             {
                 throw new ArgumentException(
-                    $"A brokerage symbol is required: {ApiPrefix}/{AccountTradesEndpoint} rejects a symbol-less " +
+                    $"A brokerage symbol is required: {ApiPrefix}/{AccountTradesEndpointFor(securityType)} rejects a symbol-less " +
                     "request with -1102, so there is no all-symbols form here.", nameof(brokerageSymbol));
             }
 
@@ -746,7 +750,7 @@ namespace QuantConnect.Brokerages.Binance
             var chunkStart = startTimeUtc;
             while (chunkStart <= endTimeUtc)
             {
-                var chunkEnd = chunkStart + MaxAccountTradesWindow;
+                var chunkEnd = chunkStart + MaxAccountTradesWindowFor(securityType);
                 if (chunkEnd > endTimeUtc)
                 {
                     chunkEnd = endTimeUtc;
@@ -758,7 +762,7 @@ namespace QuantConnect.Brokerages.Binance
 
                 while (pageStartMs <= chunkEndMs)
                 {
-                    var page = GetAccountTradesPage(brokerageSymbol, pageStartMs, chunkEndMs);
+                    var page = GetAccountTradesPage(AccountTradesEndpointFor(securityType), brokerageSymbol, pageStartMs, chunkEndMs);
                     if (page.Length == 0)
                     {
                         break;
@@ -800,7 +804,7 @@ namespace QuantConnect.Brokerages.Binance
             return trades.OrderBy(t => t.Time).ThenBy(t => t.Id).ToList();
         }
 
-        private Messages.AccountTrade[] GetAccountTradesPage(string brokerageSymbol, long startMs, long endMs)
+        private Messages.AccountTrade[] GetAccountTradesPage(string endpoint, string brokerageSymbol, long startMs, long endMs)
         {
             // Signed GET: Binance requires every parameter in the query string AND the signature
             // computed over that exact string, so the query is assembled here rather than handed to
@@ -811,7 +815,7 @@ namespace QuantConnect.Brokerages.Binance
             var symbolParameter = string.IsNullOrEmpty(brokerageSymbol) ? string.Empty : $"symbol={brokerageSymbol}&";
             var query = $"{symbolParameter}startTime={startMs}&endTime={endMs}" +
                 $"&limit={AccountTradesPageSize}&timestamp={GetNonce()}";
-            var request = new RestRequest($"{ApiPrefix}/{AccountTradesEndpoint}?{query}&signature={AuthenticationToken(query)}", Method.GET);
+            var request = new RestRequest($"{ApiPrefix}/{endpoint}?{query}&signature={AuthenticationToken(query)}", Method.GET);
             request.AddHeader(KeyHeader, ApiKey);
 
             var response = ExecuteRestRequest(request);
@@ -938,9 +942,9 @@ namespace QuantConnect.Brokerages.Binance
         /// <see cref="GetTickers"/> asks for the whole board instead; this one is for the case where
         /// a single asset needs pricing and pulling ~3000 rows every minute would be the wasteful way.
         /// </remarks>
-        public virtual PriceTicker GetTicker(string brokerageSymbol)
+        public virtual PriceTicker GetTicker(string brokerageSymbol, SecurityType? securityType = null)
         {
-            var request = new RestRequest($"{GetBaseDataEndpoint()}/ticker/price?symbol={brokerageSymbol}", Method.GET);
+            var request = new RestRequest($"{GetBaseDataEndpoint(securityType)}/ticker/price?symbol={brokerageSymbol}", Method.GET);
 
             var response = ExecuteRestRequest(request);
             if (response.StatusCode != HttpStatusCode.OK)
@@ -994,6 +998,9 @@ namespace QuantConnect.Brokerages.Binance
         {
             return "/api/v3";
         }
+
+        /// <summary>Public-data endpoint for one product; the untyped shape by default.</summary>
+        protected virtual string GetBaseDataEndpoint(SecurityType? securityType) => GetBaseDataEndpoint();
 
         /// <summary>
         /// Executes a REST request with a signature if required, handling rate limits and retries on HTTP 429 responses.

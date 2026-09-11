@@ -19,6 +19,7 @@ using System.Net;
 using Newtonsoft.Json;
 using QuantConnect.Logging;
 using QuantConnect.Orders.Ledger;
+using QuantConnect.Securities;
 using RestSharp;
 
 namespace QuantConnect.Brokerages.Binance
@@ -140,7 +141,7 @@ namespace QuantConnect.Brokerages.Binance
         /// "symbol" parameter, <c>required: true</c>. Neither endpoint has a symbol-less form.
         /// </param>
         /// <param name="clientOrderId">The <c>origClientOrderId</c> to query for.</param>
-        public virtual ClientOrderIdQueryResult QueryOrderByClientOrderId(string brokerageSymbol, string clientOrderId)
+        public virtual ClientOrderIdQueryResult QueryOrderByClientOrderId(string brokerageSymbol, string clientOrderId, SecurityType? securityType = null)
         {
             if (string.IsNullOrEmpty(brokerageSymbol))
             {
@@ -161,12 +162,15 @@ namespace QuantConnect.Brokerages.Binance
             // Signed GET, assembled the same way as GetAccountTradesPage: Binance requires every
             // parameter in the query string AND the signature computed over that exact string.
             var query = BuildOrderQueryString(brokerageSymbol, clientOrderId, GetNonce());
-            var request = new RestRequest($"{ApiPrefix}/order?{query}&signature={AuthenticationToken(query)}", Method.GET);
+            var request = new RestRequest($"{ApiPrefix}/{OrderQueryEndpointFor(securityType)}?{query}&signature={AuthenticationToken(query)}", Method.GET);
             request.AddHeader(KeyHeader, ApiKey);
 
             var response = ExecuteRestRequest(request);
             return InterpretOrderQueryResponse((int)response.StatusCode, response.Content);
         }
+
+        /// <summary>Order-query endpoint for one product; <c>order</c> by default.</summary>
+        protected virtual string OrderQueryEndpointFor(SecurityType? securityType) => "order";
 
         /// <summary>
         /// Builds the unsigned query string for GET <see cref="ApiPrefix"/>/order. Pulled out of

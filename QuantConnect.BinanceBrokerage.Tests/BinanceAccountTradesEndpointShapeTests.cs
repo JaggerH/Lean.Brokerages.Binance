@@ -16,6 +16,8 @@
 using System;
 using NUnit.Framework;
 using QuantConnect.Brokerages.Binance;
+using QuantConnect.Brokerages.Binance.Constants;
+using QuantConnect.Orders;
 
 namespace QuantConnect.Tests.Brokerages.Binance
 {
@@ -104,6 +106,25 @@ namespace QuantConnect.Tests.Brokerages.Binance
             Assert.That(exception.Message, Does.Contain("-1102"));
         }
 
+        [Test]
+        public void FuturesResolvesAlgoEndpointFromTheOrderNotJustItsType()
+        {
+            var probe = new FuturesProbe();
+            var symbol = Symbol.Create("BTCUSDT", SecurityType.CryptoFuture, Market.Binance);
+            Assert.AreEqual("order", probe.EndpointFor(new LimitOrder(symbol, 1m, 100m, DateTime.UtcNow)));
+            Assert.AreEqual(AlgoOrderEndpoints.Trade, probe.EndpointFor(new StopMarketOrder(symbol, 1m, 90m, DateTime.UtcNow)));
+        }
+
+        [Test]
+        public void TypedHooksFallBackToTheUntypedShape()
+        {
+            var probe = new FuturesProbe();
+            Assert.AreEqual(probe.TradesEndpointFor(null), probe.TradesEndpointFor(SecurityType.CryptoFuture));
+            Assert.AreEqual(probe.MaxWindow, probe.WindowFor(SecurityType.CryptoFuture));
+            Assert.AreEqual("order", probe.QueryEndpointFor(SecurityType.CryptoFuture));
+            Assert.AreEqual(probe.DataEndpointFor(null), probe.DataEndpointFor(SecurityType.CryptoFuture));
+        }
+
         #region Probes - expose the protected shape members without reaching the network
 
         private class SpotProbe : BinanceSpotRestApiClient
@@ -125,6 +146,11 @@ namespace QuantConnect.Tests.Brokerages.Binance
             public FuturesProbe() : base(null, null, "key", "secret", FuturesUrl, null) { }
             public bool RequiresSymbol => AccountTradesRequireSymbol;
             public TimeSpan MaxWindow => MaxAccountTradesWindow;
+            public string EndpointFor(Order order) => ResolveOrderEndpoint(order);
+            public string TradesEndpointFor(SecurityType? t) => AccountTradesEndpointFor(t);
+            public TimeSpan WindowFor(SecurityType? t) => MaxAccountTradesWindowFor(t);
+            public string QueryEndpointFor(SecurityType? t) => OrderQueryEndpointFor(t);
+            public string DataEndpointFor(SecurityType? t) => GetBaseDataEndpoint(t);
         }
 
         private class CoinFuturesProbe : BinanceCoinFuturesRestApiClient
