@@ -253,6 +253,81 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// One sweep off papi: balances (<c>/balance</c>), UM positions (<c>/um/positionRisk</c>),
+        /// then the account-level margin (<c>/account</c>). The base sweep stamps
+        /// <c>positions-snapshot</c> / <c>account-poll</c> only when the first two both succeed,
+        /// and the margin write is inside its own catch so its failure cannot cost the stamps.
+        /// </summary>
+        protected override List<Holding> SweepAccountWithMargin(BinanceBaseRestApiClient apiClient)
+        {
+            if (apiClient is not BinancePortfolioMarginRestApiClient client)
+            {
+                return base.SweepAccountWithMargin(apiClient);
+            }
+
+            PortfolioMarginBalance[] balances = null;
+            return SweepAccount(
+                () =>
+                {
+                    balances = client.GetBalances();
+                    return balances.Where(b => b.Amount != 0 || b.CrossMarginBorrowed != 0 || b.UmWalletBalance != 0).ToArray<BalanceEntry>();
+                },
+                client.GetAccountHoldings,
+                () => WritePortfolioMarginMargin(client.GetPortfolioMarginAccount(), balances));
+        }
+
+        /// <summary>
+        /// Writes the account-level margin slot from <c>/papi/v1/account</c>. Every figure is the
+        /// venue's own USD number — nothing is derived. <c>MaintenanceMarginRate</c> carries
+        /// <c>uniMMR</c>, a LEVEL (falls toward the liquidation line), not a percentage: the same
+        /// caveat as the cross-margin write. <c>TotalLiability</c> is what the account owes:
+        /// cross-margin borrow plus any UM wallet under zero, summed per asset. Assets other than the
+        /// account currency are counted at face value only when nothing is owed in them; owing a
+        /// non-USDT asset drops the write rather than pricing it here (the composite layer then
+        /// falls back to its own estimate).
+        /// Nothing is written when <c>totalAvailableBalance</c> or <c>actualEquity</c> is absent:
+        /// a fresh zero would silently close the venue.
+        /// </summary>
+        internal void WritePortfolioMarginMargin(PortfolioMarginAccount account, PortfolioMarginBalance[] balances)
+        {
+            if (account?.TotalAvailableBalance == null || account.ActualEquity == null)
+            {
+                Log.Error($"{nameof(BinancePortfolioMarginBrokerage)}.WritePortfolioMarginMargin(): {MarketName} /papi/v1/account " +
+                          "reply lacks totalAvailableBalance or actualEquity; margin slot left as it was.");
+                return;
+            }
+
+            var liability = 0m;
+            foreach (var row in balances ?? Array.Empty<PortfolioMarginBalance>())
+            {
+                var owed = row.CrossMarginBorrowed + row.CrossMarginInterest + Math.Max(0m, -row.UmWalletBalance);
+                if (owed == 0m)
+                {
+                    continue;
+                }
+                if (!string.Equals(row.Asset, "USDT", StringComparison.OrdinalIgnoreCase))
+                {
+                    Log.Error($"{nameof(BinancePortfolioMarginBrokerage)}.WritePortfolioMarginMargin(): {MarketName} owes {owed} {row.Asset}; " +
+                              "liability in a non-USDT asset is not priced here, margin slot left as it was.");
+                    return;
+                }
+                liability += owed;
+            }
+
+            BrokerageDataService.Instance.UpdateMargin(MarketName, new BrokerageDataService.AccountMarginData
+            {
+                TotalEquity = account.ActualEquity.Value,
+                MarginBalance = account.AccountEquity ?? account.ActualEquity.Value,
+                AvailableMargin = account.TotalAvailableBalance.Value,
+                InitialMarginUsed = account.AccountInitialMargin ?? 0m,
+                MaintenanceMarginUsed = account.AccountMaintMargin ?? 0m,
+                MaintenanceMarginRate = account.UniMmr ?? 0m,
+                TotalLiability = liability,
+                VenueTimeUtc = account.UpdateTime > 0 ? Time.UnixMillisecondTimeStampToDateTime(account.UpdateTime) : DateTime.UtcNow
+            });
+        }
+
+        /// <summary>
         /// Rejection codes that will not clear on retry, in the form they appear in the papi error
         /// body (<c>{"code":-4061,...}</c>) that <c>PlaceOrder</c> puts on the order event. Everything
         /// else is bounded by the risk model's retry budget (10 rejections, then the leg is blocked).

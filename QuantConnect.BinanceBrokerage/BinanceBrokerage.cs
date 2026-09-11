@@ -356,6 +356,15 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         private BrokerageDataService.CurrencyBalance ToCurrencyBalance(Messages.BalanceEntry entry, DateTime now) => entry switch
         {
+            Messages.PortfolioMarginBalance pm => new BrokerageDataService.CurrencyBalance
+            {
+                AvailableBalance = pm.CrossMarginFree,
+                FrozenBalance = pm.CrossMarginLocked,
+                // Both wallets: the coins in cross margin plus the UM wallet and its open PnL.
+                Equity = pm.TotalWalletBalance + pm.UmUnrealizedPnl,
+                Borrowed = pm.CrossMarginBorrowed,
+                UpdatedAt = now
+            },
             Messages.MarginBalance margin => new BrokerageDataService.CurrencyBalance
             {
                 AvailableBalance = margin.Free,

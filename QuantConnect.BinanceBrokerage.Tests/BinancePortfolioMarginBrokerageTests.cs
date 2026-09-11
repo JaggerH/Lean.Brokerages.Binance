@@ -20,6 +20,7 @@ using NUnit.Framework;
 using NUnit.Framework.Legacy;
 using QuantConnect.Brokerages.Binance;
 using QuantConnect.Brokerages.Binance.Extensions;
+using QuantConnect.Brokerages.Binance.Messages;
 using QuantConnect.Logging;
 using QuantConnect.Packets;
 
@@ -28,6 +29,39 @@ namespace QuantConnect.Tests.Brokerages.Binance
     [TestFixture]
     public class BinancePortfolioMarginBrokerageTests
     {
+        [SetUp]
+        public void ResetPlane() => QuantConnect.Securities.UnifiedMargin.BrokerageDataService.Reset();
+
+        [Test]
+        public void MarginSlotMapsTheAccountFigures_AndUniMmrIsALevelNotARate()
+        {
+            var brokerage = new BinancePortfolioMarginBrokerage();
+            brokerage.WritePortfolioMarginMargin(
+                new PortfolioMarginAccount { ActualEquity = 1000m, AccountEquity = 1010m, TotalAvailableBalance = 700m,
+                    AccountInitialMargin = 200m, AccountMaintMargin = 100m, UniMmr = 5.2m },
+                new[] { new PortfolioMarginBalance { Asset = "USDT", TotalWalletBalance = 900m, CrossMarginBorrowed = 50m, UmWalletBalance = -20m } });
+
+            Assert.IsTrue(QuantConnect.Securities.UnifiedMargin.BrokerageDataService.Instance.TryGetMargin(Market.Binance, out var margin));
+            Assert.AreEqual(1000m, margin.TotalEquity);
+            Assert.AreEqual(1010m, margin.MarginBalance);
+            Assert.AreEqual(700m, margin.AvailableMargin);
+            Assert.AreEqual(200m, margin.InitialMarginUsed);
+            Assert.AreEqual(100m, margin.MaintenanceMarginUsed);
+            Assert.AreEqual(5.2m, margin.MaintenanceMarginRate, "uniMMR is a level ratio filed in the rate field, same caveat as cross margin");
+            Assert.AreEqual(70m, margin.TotalLiability, "borrowed 50 plus the 20 the UM wallet is under water");
+        }
+
+        [Test]
+        public void MarginSlotIsNotWrittenWhenAvailableOrEquityIsMissing()
+        {
+            var brokerage = new BinancePortfolioMarginBrokerage();
+            brokerage.WritePortfolioMarginMargin(new PortfolioMarginAccount { ActualEquity = 1000m }, new PortfolioMarginBalance[0]);
+            Assert.IsFalse(QuantConnect.Securities.UnifiedMargin.BrokerageDataService.Instance.TryGetMargin(Market.Binance, out _));
+
+            brokerage.WritePortfolioMarginMargin(new PortfolioMarginAccount { TotalAvailableBalance = 700m }, new PortfolioMarginBalance[0]);
+            Assert.IsFalse(QuantConnect.Securities.UnifiedMargin.BrokerageDataService.Instance.TryGetMargin(Market.Binance, out _));
+        }
+
         [Test]
         public void CarriesBothProductsOnTheOneMarketKey()
         {
