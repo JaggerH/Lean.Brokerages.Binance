@@ -106,7 +106,7 @@ namespace QuantConnect.Brokerages.Binance
             foreach (var symbol in symbols)
             {
                 var brokerageSymbol = _symbolMapper.GetBrokerageSymbol(symbol);
-                foreach (var trade in client.GetAccountTrades(brokerageSymbol, startTimeUtc, endTimeUtc))
+                foreach (var trade in client.GetAccountTrades(brokerageSymbol, startTimeUtc, endTimeUtc, symbol.SecurityType))
                 {
                     records.Add(ToExecutionRecord(trade, symbol));
                 }
@@ -138,7 +138,7 @@ namespace QuantConnect.Brokerages.Binance
 
             foreach (var trade in client.GetAccountTrades(null, startTimeUtc, endTimeUtc))
             {
-                var symbol = TryGetLeanSymbol(trade.Symbol);
+                var symbol = TryGetLeanSymbol(trade.Symbol, GetSupportedSecurityType());
                 if (symbol == null)
                 {
                     unmapped++;

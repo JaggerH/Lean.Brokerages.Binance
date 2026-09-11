@@ -834,6 +834,20 @@ namespace QuantConnect.Brokerages.Binance.Tests
             }
         }
 
+        [Test]
+        public void ExecutionReportIsSpotShaped_AndOrderTradeUpdateIsFutures()
+        {
+            var spot = JObject.Parse("{\"e\":\"executionReport\",\"s\":\"BTCUSDT\",\"c\":\"c1\",\"i\":1,\"x\":\"NEW\",\"X\":\"NEW\"}");
+            Assert.IsTrue(BinanceBrokerage.TryGetExecution(spot, out var spotExecution, out _));
+            Assert.AreEqual(SecurityType.Crypto, spotExecution.SecurityType);
+            Assert.IsNull(spotExecution.FuturesType);
+
+            var um = JObject.Parse("{\"e\":\"ORDER_TRADE_UPDATE\",\"fs\":\"UM\",\"o\":{\"s\":\"BTCUSDT\",\"c\":\"c2\",\"i\":2,\"x\":\"NEW\",\"X\":\"NEW\"}}");
+            Assert.IsTrue(BinanceBrokerage.TryGetExecution(um, out var umExecution, out _));
+            Assert.AreEqual(SecurityType.CryptoFuture, umExecution.SecurityType);
+            Assert.AreEqual("UM", umExecution.FuturesType);
+        }
+
         [TestCaseSource(nameof(OrderWebSocketMessages))]
         public void MappingWebSocketOrderMessageToLeanOrder(OrderResponse response)
         {

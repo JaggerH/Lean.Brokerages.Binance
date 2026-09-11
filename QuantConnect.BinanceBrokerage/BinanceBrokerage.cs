@@ -683,7 +683,7 @@ namespace QuantConnect.Brokerages.Binance
         /// ONCE here and shared with the margin write: two reads of the same endpoint a moment apart
         /// can disagree, which would have the slot describe an account the balances never saw.
         /// </summary>
-        private List<Holding> SweepAccountWithMargin(BinanceBaseRestApiClient apiClient)
+        protected virtual List<Holding> SweepAccountWithMargin(BinanceBaseRestApiClient apiClient)
         {
             // TODO: the futures clients could fill the same slot from /fapi/v2/account
             // (totalMarginBalance / availableBalance / totalInitialMargin / totalMaintMargin), which
@@ -914,7 +914,7 @@ namespace QuantConnect.Brokerages.Binance
         /// not "nothing to correct", so it must not pass silently. Never throws: a public endpoint
         /// hiccup must not turn into a failed Connect.
         /// </remarks>
-        private void SyncSymbolProperties()
+        protected virtual void SyncSymbolProperties()
         {
             try
             {
@@ -1025,7 +1025,7 @@ namespace QuantConnect.Brokerages.Binance
         internal bool TryCreateLeanOrder(Messages.OpenOrder item, out Order order)
         {
             var orderQuantity = item.Quantity;
-            var orderLeanSymbol = _symbolMapper.GetLeanSymbol(item.Symbol, GetSupportedSecurityType(), MarketName);
+            var orderLeanSymbol = _symbolMapper.GetLeanSymbol(item.Symbol, item.SecurityType ?? GetSupportedSecurityType(), MarketName);
             var orderTime = Time.UnixMillisecondTimeStampToDateTime(item.Time);
             // Order.Tag's setter is internal, so this is the only place a cross-assembly brokerage
             // can hand it a value — the ledger recovery flow (Engine/TransactionHandlers) reads it
@@ -1419,7 +1419,7 @@ namespace QuantConnect.Brokerages.Binance
         protected virtual bool CanSubscribe(Symbol symbol)
         {
             return !symbol.Value.Contains("UNIVERSE") &&
-                   symbol.SecurityType == GetSupportedSecurityType() &&
+                   SupportedSecurityTypes.Contains(symbol.SecurityType) &&
                    symbol.ID.Market == MarketName &&
                    _symbolMapper.IsKnownLeanSymbol(symbol);
         }
@@ -1431,6 +1431,13 @@ namespace QuantConnect.Brokerages.Binance
         {
             return SecurityType.Crypto;
         }
+
+        /// <summary>
+        /// Every product this instance carries. One entry for the single-product brokerages; the
+        /// first entry is <see cref="GetSupportedSecurityType"/> and is what code that has no
+        /// product in hand (symbol weights) falls back to.
+        /// </summary>
+        protected virtual IReadOnlyCollection<SecurityType> SupportedSecurityTypes => new[] { GetSupportedSecurityType() };
 
         #endregion IDataQueueHandler
 
@@ -1513,7 +1520,7 @@ namespace QuantConnect.Brokerages.Binance
                 maximumWebSocketConnections,
                 symbolWeights,
                 MaximumSymbolsPerConnection,
-                OnDataMessage);
+                securityType => message => OnDataMessage(message, securityType));
 
             // can be null, if BinanceBrokerage is used as DataQueueHandler only
             if (_algorithm != null)
@@ -1669,7 +1676,7 @@ namespace QuantConnect.Brokerages.Binance
             int maximumWebSocketConnections,
             Dictionary<Symbol, int> symbolWeights,
             int maximumSymbolsPerConnection,
-            Action<WebSocketMessage> onDataMessage)
+            Func<SecurityType, Action<WebSocketMessage>> onDataMessageFor)
         {
             var manager = new BrokerageMultiWebSocketSubscriptionManager(
                 dataWsUrl,
@@ -1679,7 +1686,7 @@ namespace QuantConnect.Brokerages.Binance
                 () => new BinanceWebSocketWrapper(null),
                 Subscribe,
                 Unsubscribe,
-                onDataMessage,
+                onDataMessageFor(GetSupportedSecurityType()),
                 new TimeSpan(23, 45, 0));
 
             return new()

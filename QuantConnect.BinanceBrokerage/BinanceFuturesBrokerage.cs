@@ -132,12 +132,13 @@ namespace QuantConnect.Brokerages.Binance
             int maximumWebSocketConnections,
             Dictionary<Symbol, int> symbolWeights,
             int maximumSymbolsPerConnection,
-            Action<WebSocketMessage> onDataMessage)
+            Func<SecurityType, Action<WebSocketMessage>> onDataMessageFor)
         {
             // dataWsUrl is the private user-data stream; derive sibling
             // market (aggTrade) and public (bookTicker) stream URLs.
             var tradeUrl = dataWsUrl.Replace("/private/", "/market/");
             var quoteUrl = dataWsUrl.Replace("/private/", "/public/");
+            var onDataMessage = onDataMessageFor(SecurityType.CryptoFuture);
 
             var tradeManager = new BrokerageMultiWebSocketSubscriptionManager(
                 tradeUrl,

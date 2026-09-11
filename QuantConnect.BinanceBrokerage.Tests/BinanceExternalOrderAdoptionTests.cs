@@ -64,7 +64,11 @@ namespace QuantConnect.Brokerages.Binance.Tests
                        "\"t\":\"9100\",\"S\":\"SELL\",\"X\":\"FILLED\",\"x\":\"TRADE\",\"o\":\"MARKET\"," +
                        "\"T\":1597019583085,\"L\":60000,\"l\":5,\"n\":0,\"N\":\"USDT\"," +
                        "\"q\":5,\"p\":60000}";
-            return JsonConvert.DeserializeObject<Execution>(json);
+            var execution = JsonConvert.DeserializeObject<Execution>(json);
+            // Bypasses TryGetExecution (which stamps SecurityType from the event name), so the
+            // spot shape this fixture simulates must be set explicitly here.
+            execution.SecurityType = SecurityType.Crypto;
+            return execution;
         }
 
         private static BinanceBrokerage NewBrokerage(out List<NewBrokerageOrderNotificationEventArgs> adopted,

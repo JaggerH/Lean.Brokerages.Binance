@@ -16,6 +16,7 @@
 using System;
 using Newtonsoft.Json;
 using QuantConnect.Brokerages.Binance.Converters;
+using QuantConnect;
 
 namespace QuantConnect.Brokerages.Binance.Messages
 {
@@ -51,7 +52,12 @@ namespace QuantConnect.Brokerages.Binance.Messages
     [JsonConverter(typeof(OpenOrderResponseConverter))]
     public class OpenOrder : Order
     {
-
+        /// <summary>
+        /// Set by a client that lists several products in one call (Portfolio Margin), so the
+        /// brokerage can map the symbol without guessing. Null means "the client's one product".
+        /// </summary>
+        [JsonIgnore]
+        public SecurityType? SecurityType { get; set; }
     }
 
     [JsonConverter(typeof(NewOrderResponseConverter))]

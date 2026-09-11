@@ -18,6 +18,7 @@ using Newtonsoft.Json;
 using QuantConnect.Orders;
 using Newtonsoft.Json.Converters;
 using QuantConnect.Brokerages.Binance.Enums;
+using QuantConnect;
 
 namespace QuantConnect.Brokerages.Binance.Messages
 {
@@ -131,6 +132,23 @@ namespace QuantConnect.Brokerages.Binance.Messages
         public FuturesExpiredReason ExpiredReason { get; set; }
 
         public OrderDirection Direction => Side.Equals("BUY", StringComparison.OrdinalIgnoreCase) ? OrderDirection.Buy : OrderDirection.Sell;
+
+        /// <summary>
+        /// Which product this report came from, decided by the EVENT NAME in
+        /// <see cref="BinanceBrokerage.TryGetExecution"/>: <c>executionReport</c> is the spot-shaped
+        /// stream (spot, cross margin, and Portfolio Margin's margin product), <c>ORDER_TRADE_UPDATE</c>
+        /// is futures. Not a JSON field. Needed because the same string (<c>BTCUSDT</c>) names both
+        /// a spot pair and a perpetual and one stream can carry both.
+        /// </summary>
+        [JsonIgnore]
+        public SecurityType SecurityType { get; set; }
+
+        /// <summary>
+        /// Portfolio Margin's <c>fs</c> on <c>ORDER_TRADE_UPDATE</c>: <c>UM</c> or <c>CM</c>. Null on
+        /// every other stream. Not a JSON field of the inner <c>o</c> object; lifted from the envelope.
+        /// </summary>
+        [JsonIgnore]
+        public string FuturesType { get; set; }
     }
 
 #pragma warning restore 1591

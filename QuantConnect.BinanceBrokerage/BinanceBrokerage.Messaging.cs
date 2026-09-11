@@ -83,6 +83,11 @@ namespace QuantConnect.Brokerages.Binance
                 var objData = obj;
                 if (TryGetExecution(objData, out var execution, out var action))
                 {
+                    if (!ShouldHandleExecution(execution))
+                    {
+                        return;
+                    }
+
                     switch (action)
                     {
                         case ExecutionAction.Cancel:
@@ -127,9 +132,12 @@ namespace QuantConnect.Brokerages.Binance
                 {
                     case "executionReport":
                         execution = objData.ToObject<Execution>();
+                        execution.SecurityType = SecurityType.Crypto;
                         break;
                     case "ORDER_TRADE_UPDATE":
                         execution = objData["o"].ToObject<Execution>();
+                        execution.SecurityType = SecurityType.CryptoFuture;
+                        execution.FuturesType = objData["fs"]?.Value<string>();
                         break;
                     default:
                         return false;
@@ -138,6 +146,7 @@ namespace QuantConnect.Brokerages.Binance
             else if (objData["event"]?["e"]?.Value<string>() == "executionReport")
             {
                 execution = objData["event"].ToObject<Execution>();
+                execution.SecurityType = SecurityType.Crypto;
             }
 
             if (execution == null)
@@ -199,7 +208,14 @@ namespace QuantConnect.Brokerages.Binance
             return true;
         }
 
-        private void OnDataMessage(WebSocketMessage webSocketMessage)
+        /// <summary>
+        /// Whether a parsed order report belongs to a product this instance trades. True for every
+        /// single-product brokerage; a multi-product one (Portfolio Margin) refuses the products it
+        /// does not carry, out loud, instead of mapping their symbols onto the wrong product.
+        /// </summary>
+        protected virtual bool ShouldHandleExecution(Execution execution) => true;
+
+        private void OnDataMessage(WebSocketMessage webSocketMessage, SecurityType securityType)
         {
             var e = (WebSocketClientWrapper.TextMessage)webSocketMessage.Data;
 
@@ -230,20 +246,20 @@ namespace QuantConnect.Brokerages.Binance
                             // futures feed send upper and lower case T confusing json
                             trade.Time = objData["T"].ToObject<long>();
                             EmitTradeTick(
-                                _symbolMapper.GetLeanSymbol(trade.Symbol, GetSupportedSecurityType(), MarketName),
+                                _symbolMapper.GetLeanSymbol(trade.Symbol, securityType, MarketName),
                                 Time.UnixMillisecondTimeStampToDateTime(trade.Time),
                                 trade.Price,
                                 trade.Quantity);
                             break;
                         case "bookTicker":
                             // futures stream the event type but spot doesn't, that's why we have the next 'else if'
-                            HandleQuoteTick(objData);
+                            HandleQuoteTick(objData, securityType);
                             break;
                     }
                 }
                 else if (objData["u"] != null)
                 {
-                    HandleQuoteTick(objData);
+                    HandleQuoteTick(objData, securityType);
                 }
             }
             catch (Exception exception)
@@ -253,11 +269,11 @@ namespace QuantConnect.Brokerages.Binance
             }
         }
 
-        private void HandleQuoteTick(JObject objData)
+        private void HandleQuoteTick(JObject objData, SecurityType securityType)
         {
             var quote = objData.ToObject<BestBidAskQuote>();
             EmitQuoteTick(
-                _symbolMapper.GetLeanSymbol(quote.Symbol, GetSupportedSecurityType(), MarketName),
+                _symbolMapper.GetLeanSymbol(quote.Symbol, securityType, MarketName),
                 quote.BestBidPrice,
                 quote.BestBidSize,
                 quote.BestAskPrice,
@@ -305,7 +321,7 @@ namespace QuantConnect.Brokerages.Binance
         {
             try
             {
-                var leanSymbol = TryGetLeanSymbol(data.Symbol);
+                var leanSymbol = TryGetLeanSymbol(data.Symbol, data.SecurityType);
                 // AlgoOrderId has no matching client key here (Futures algo orders use a separate
                 // clientAlgoId, out of scope — see BinanceBrokerage.BuildClientOrderId), so it is
                 // never ledger-resolvable; data.ClientOrderId pairs only with data.OrderId.
@@ -402,7 +418,7 @@ namespace QuantConnect.Brokerages.Binance
         internal void OnNewBrokerageOrder(Execution execution)
         {
             // If Lean already tracks this order (placed via PlaceOrder), skip it
-            var leanSymbol = TryGetLeanSymbol(execution.Symbol);
+            var leanSymbol = TryGetLeanSymbol(execution.Symbol, execution.SecurityType);
             var existingOrder = GetLeanOrder(execution.AlgoOrderId, null, leanSymbol, out var entry);
             if (existingOrder == null)
             {
@@ -677,7 +693,7 @@ namespace QuantConnect.Brokerages.Binance
         /// throwing when it cannot be mapped - the callers run on the websocket thread and must
         /// not lose a fill over an unrecognized ticker.
         /// </summary>
-        private Symbol TryGetLeanSymbol(string brokerageSymbol)
+        private Symbol TryGetLeanSymbol(string brokerageSymbol, SecurityType securityType)
         {
             if (string.IsNullOrEmpty(brokerageSymbol))
             {
@@ -685,7 +701,7 @@ namespace QuantConnect.Brokerages.Binance
             }
             try
             {
-                return _symbolMapper.GetLeanSymbol(brokerageSymbol, GetSupportedSecurityType(), MarketName);
+                return _symbolMapper.GetLeanSymbol(brokerageSymbol, securityType, MarketName);
             }
             catch (Exception e)
             {

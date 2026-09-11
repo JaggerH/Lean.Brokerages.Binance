@@ -64,7 +64,7 @@ namespace QuantConnect.Brokerages.Binance
             try
             {
                 var brokerageSymbol = _symbolMapper.GetBrokerageSymbol(symbol);
-                return ApiClient.QueryOrderByClientOrderId(brokerageSymbol, clientOrderId);
+                return ApiClient.QueryOrderByClientOrderId(brokerageSymbol, clientOrderId, symbol.SecurityType);
             }
             catch (Exception ex)
             {
