@@ -37,7 +37,12 @@ namespace QuantConnect.Tests.Brokerages.Binance
           {""symbol"":""BTCUSDT_260925"",""contractType"":""CURRENT_QUARTER"",""quoteAsset"":""USDT"",""contractSize"":0,
            ""filters"":[{""filterType"":""PRICE_FILTER"",""tickSize"":""0.1""},
                         {""filterType"":""LOT_SIZE"",""stepSize"":""0.001"",""minQty"":""0.001""},
-                        {""filterType"":""MIN_NOTIONAL"",""notional"":""50""}]}]}";
+                        {""filterType"":""MIN_NOTIONAL"",""notional"":""50""}]},
+          {""symbol"":""TSLAUSDT"",""contractType"":""TRADIFI_PERPETUAL"",""quoteAsset"":""USDT"",""contractSize"":0,
+           ""underlyingType"":""EQUITY"",""underlyingSubType"":[""TradFi""],
+           ""filters"":[{""filterType"":""PRICE_FILTER"",""tickSize"":""0.00001""},
+                        {""filterType"":""LOT_SIZE"",""stepSize"":""0.01"",""minQty"":""0.01""},
+                        {""filterType"":""MIN_NOTIONAL"",""notional"":""5""}]}]}";
 
         private const string CoinM = @"{""symbols"":[
           {""symbol"":""BTCUSD_PERP"",""contractType"":""PERPETUAL"",""quoteAsset"":""USD"",""contractSize"":100,
@@ -57,7 +62,7 @@ namespace QuantConnect.Tests.Brokerages.Binance
         {
             var rows = BinanceExchangeInfoParser.ParseFutures(Market.Binance, JsonConvert.DeserializeObject<ExchangeInfo>(UsdM)).ToList();
 
-            Assert.AreEqual(1, rows.Count, "dated deliverables are not perpetuals");
+            Assert.AreEqual(2, rows.Count, "dated deliverables are not perpetuals; crypto and TradFi perpetuals both are");
             var (key, props) = (rows[0].Key, rows[0].Value);
             Assert.AreEqual("binance", key.Market);
             Assert.AreEqual("ALLUSDT", key.Symbol);
@@ -67,6 +72,21 @@ namespace QuantConnect.Tests.Brokerages.Binance
             Assert.AreEqual(1m, props.LotSize);
             Assert.AreEqual(5m, props.MinimumOrderSize, "futures name the notional field 'notional'");
             Assert.AreEqual(10m, props.MinimumOrderQuantity, "minQty is NOT stepSize on this symbol");
+        }
+
+        [Test]
+        public void UsdM_TradFiPerpetual_IsAPerpetualToo()
+        {
+            // 股票永续的 contractType 是 TRADIFI_PERPETUAL，不是 PERPETUAL。只认后者会把 TSLAUSDT 这类合约
+            // 静默扔掉：合约属性同步不进内存，tradfi 那条腿下单没有尺寸依据。
+            var rows = BinanceExchangeInfoParser.ParseFutures(Market.Binance, JsonConvert.DeserializeObject<ExchangeInfo>(UsdM)).ToList();
+
+            var tsla = rows.Single(r => r.Key.Symbol == "TSLAUSDT");
+            Assert.AreEqual(SecurityType.CryptoFuture, tsla.Key.SecurityType);
+            Assert.AreEqual(0.00001m, tsla.Value.MinimumPriceVariation);
+            Assert.AreEqual(0.01m, tsla.Value.LotSize);
+            Assert.AreEqual(0.01m, tsla.Value.MinimumOrderQuantity);
+            Assert.AreEqual(5m, tsla.Value.MinimumOrderSize);
         }
 
         [Test]

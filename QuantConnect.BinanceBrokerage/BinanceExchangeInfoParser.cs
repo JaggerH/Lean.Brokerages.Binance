@@ -79,12 +79,15 @@ namespace QuantConnect.Brokerages.Binance
         /// <summary>
         /// Perpetual rows (<see cref="SecurityType.CryptoFuture"/>) from a USD-M (/fapi) or COIN-M (/dapi)
         /// exchangeInfo. Dated deliverables are skipped; the Lean symbol drops the <c>_PERP</c> suffix.
+        /// Both perpetual kinds count: crypto (<c>PERPETUAL</c>) and TradFi — stock, index, commodity
+        /// (<c>TRADIFI_PERPETUAL</c>, <c>underlyingType</c> EQUITY/INDEX/COMMODITY). Matching only the
+        /// first silently drops every stock perpetual from the contract table.
         /// </summary>
         public static IEnumerable<KeyValuePair<SecurityDatabaseKey, SymbolProperties>> ParseFutures(string market, ExchangeInfo info)
         {
             foreach (var symbol in info?.Symbols ?? Array.Empty<ExchangeInfoSymbol>())
             {
-                if (!string.Equals(symbol.ContractType, "PERPETUAL", StringComparison.InvariantCultureIgnoreCase))
+                if (!IsPerpetual(symbol.ContractType))
                 {
                     continue;
                 }
@@ -119,6 +122,17 @@ namespace QuantConnect.Brokerages.Binance
         private static JObject Filter(ExchangeInfoSymbol symbol, string filterType)
         {
             return symbol.Filters?.FirstOrDefault(f => f.Value<string>("filterType") == filterType);
+        }
+
+        /// <summary>
+        /// True for the two perpetual contract types Binance publishes: <c>PERPETUAL</c> (crypto) and
+        /// <c>TRADIFI_PERPETUAL</c> (stock / index / commodity, the TradFi tab). Dated contracts
+        /// (<c>CURRENT_QUARTER</c>, <c>NEXT_QUARTER</c>) are not.
+        /// </summary>
+        public static bool IsPerpetual(string contractType)
+        {
+            return string.Equals(contractType, "PERPETUAL", StringComparison.InvariantCultureIgnoreCase)
+                || string.Equals(contractType, "TRADIFI_PERPETUAL", StringComparison.InvariantCultureIgnoreCase);
         }
 
         /// <summary>
