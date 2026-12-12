@@ -24,6 +24,7 @@ using System;
 using System.Linq;
 using QuantConnect.Util;
 using QuantConnect.Orders;
+using QuantConnect.Interfaces;
 using QuantConnect.Brokerages.Binance.Extensions;
 using QuantConnect.Brokerages.Binance.Constants;
 
@@ -241,6 +242,27 @@ namespace QuantConnect.Brokerages.Binance
         private static bool IsAlgoOrder(OrderType type)
         {
             return _algoOrderTypes.Contains(type);
+        }
+
+        /// <summary>
+        /// Gets settled funding rate history for a perpetual contract (public read-only endpoint).
+        /// Calls <c>GET /fapi/v1/fundingRate</c> against the configured UM Futures base URL
+        /// (compatible with both <c>fapi.binance.com</c> and <c>testnet.binancefuture.com</c>)
+        /// and returns records ordered newest-first.
+        /// </summary>
+        public virtual List<FundingRateRecord> GetFundingRateHistory(string brokerageSymbol, int limit = 100)
+        {
+            return GetFundingRateHistoryCore(ApiPrefix, brokerageSymbol, limit);
+        }
+
+        /// <summary>
+        /// Gets 1-minute premium index history for a perpetual contract (public read-only endpoint).
+        /// Calls <c>GET /fapi/v1/premiumIndexKlines</c> against the configured UM Futures base URL,
+        /// paginating forward and returning records strictly within <c>(startUtc, endUtc]</c>, oldest-first.
+        /// </summary>
+        public virtual List<PremiumRecord> GetPremiumHistory(string brokerageSymbol, DateTime startUtc, DateTime endUtc)
+        {
+            return GetPremiumHistoryCore(ApiPrefix, brokerageSymbol, startUtc, endUtc);
         }
 
         /// <summary>

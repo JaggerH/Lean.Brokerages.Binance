@@ -19,6 +19,7 @@ using System.Linq;
 using System.Net;
 using Newtonsoft.Json;
 using QuantConnect.Brokerages.Binance.Messages;
+using QuantConnect.Interfaces;
 using QuantConnect.Logging;
 using QuantConnect.Orders;
 using QuantConnect.Securities;
@@ -48,8 +49,8 @@ namespace QuantConnect.Brokerages.Binance
             string apiKey, string apiSecret, string papiUrl, string spotApiUrl, string futuresApiUrl, RateGate restRateLimiter)
             : base(symbolMapper, securityProvider, apiKey, apiSecret, papiUrl, restRateLimiter)
         {
-            _spotApiUrl = spotApiUrl.TrimEnd('/');
-            _futuresApiUrl = futuresApiUrl.TrimEnd('/');
+            _spotApiUrl = (string.IsNullOrWhiteSpace(spotApiUrl) ? "https://api.binance.com" : spotApiUrl).TrimEnd('/');
+            _futuresApiUrl = (string.IsNullOrWhiteSpace(futuresApiUrl) ? "https://fapi.binance.com" : futuresApiUrl).TrimEnd('/');
         }
 
         protected override string ApiPrefix => "/papi/v1";
@@ -103,6 +104,26 @@ namespace QuantConnect.Brokerages.Binance
                 return null;
             }
             return JsonConvert.DeserializeObject<ExchangeInfo>(response.Content);
+        }
+
+        /// <summary>
+        /// Gets settled funding rate history for a UM perpetual contract via the configured public
+        /// futures host (<c>{_futuresApiUrl}/fapi/v1/fundingRate</c>), never <c>papi.binance.com</c>.
+        /// Returns records ordered newest-first.
+        /// </summary>
+        public virtual List<FundingRateRecord> GetFundingRateHistory(string brokerageSymbol, int limit = 100)
+        {
+            return GetFundingRateHistoryCore($"{_futuresApiUrl}/fapi/v1", brokerageSymbol, limit);
+        }
+
+        /// <summary>
+        /// Gets 1-minute premium index history for a UM perpetual contract via the configured public
+        /// futures host (<c>{_futuresApiUrl}/fapi/v1/premiumIndexKlines</c>), never <c>papi.binance.com</c>.
+        /// Returns records strictly within <c>(startUtc, endUtc]</c>, oldest-first.
+        /// </summary>
+        public virtual List<PremiumRecord> GetPremiumHistory(string brokerageSymbol, DateTime startUtc, DateTime endUtc)
+        {
+            return GetPremiumHistoryCore($"{_futuresApiUrl}/fapi/v1", brokerageSymbol, startUtc, endUtc);
         }
 
         protected override JsonConverter CreateAccountConverter() =>

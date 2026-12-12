@@ -98,6 +98,7 @@ namespace QuantConnect.Brokerages.Binance
                 Composer.Instance.GetExportedValueByTypeName<IDataAggregator>(Config.Get("data-aggregator", "QuantConnect.Lean.Engine.DataFeeds.AggregationManager"), forceTypeNameOnExisting: false),
                 job);
             Composer.Instance.AddPart<IDataQueueHandler>(brokerage);
+            Composer.Instance.AddPart<IFundingRateHistoryProvider>(brokerage);
 
             return brokerage;
         }

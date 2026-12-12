@@ -1014,11 +1014,16 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// The configured REST base URL (exposed for unit tests verifying endpoint routing).
+        /// </summary>
+        internal Uri BaseUrl => _restClient?.BaseUrl;
+
+        /// <summary>
         /// Executes a REST request while handling rate limits and retries on HTTP 429 responses.
         /// </summary>
         /// <param name="request">The REST request to execute.</param>
         /// <returns>The response from the REST API.</returns>
-        protected IRestResponse ExecuteRestRequest(IRestRequest request)
+        protected virtual IRestResponse ExecuteRestRequest(IRestRequest request)
         {
             return ExecuteRestRequestInternal(request, null, false);
         }

@@ -19,6 +19,7 @@ using QuantConnect.Util;
 using QuantConnect.Packets;
 using QuantConnect.Securities;
 using QuantConnect.Interfaces;
+using QuantConnect.Logging;
 using QuantConnect.Configuration;
 using QuantConnect.Brokerages.Binance.Constants;
 using System;
@@ -30,7 +31,7 @@ namespace QuantConnect.Brokerages.Binance
     /// Binance USDT Futures brokerage implementation
     /// </summary>
     [BrokerageFactory(typeof(BinanceFuturesBrokerageFactory))]
-    public class BinanceFuturesBrokerage : BinanceBrokerage
+    public class BinanceFuturesBrokerage : BinanceBrokerage, IFundingRateHistoryProvider
     {
         /// <summary>
         /// Gets the trade channel name used for streaming trade information in the overridden context.
@@ -115,8 +116,70 @@ namespace QuantConnect.Brokerages.Binance
         protected override BinanceBaseRestApiClient GetApiClient(ISymbolMapper symbolMapper, ISecurityProvider securityProvider,
             string restApiUrl, string apiKey, string apiSecret, RateGate rateGate)
         {
-            restApiUrl ??= Config.Get(BinanceFuturesBrokerageFactory.ApiUrlKeyName, "https://fapi.binance.com");
+            if (string.IsNullOrWhiteSpace(restApiUrl))
+            {
+                restApiUrl = Config.Get(BinanceFuturesBrokerageFactory.ApiUrlKeyName, "https://fapi.binance.com");
+            }
             return new BinanceFuturesRestApiClient(symbolMapper, securityProvider, apiKey, apiSecret, restApiUrl, rateGate);
+        }
+
+        /// <summary>
+        /// <see cref="IFundingRateHistoryProvider"/> implementation: fetches settled funding rate history
+        /// (newest first) for Binance USD-M perpetual contracts. Non-perpetual symbols return an empty list.
+        /// </summary>
+        public List<FundingRateRecord> GetFundingRateHistory(Symbol symbol, int limit = 100)
+        {
+            if (symbol == null || symbol.SecurityType != SecurityType.CryptoFuture ||
+                !string.Equals(symbol.ID.Market, MarketName, StringComparison.OrdinalIgnoreCase))
+            {
+                return new List<FundingRateRecord>();
+            }
+
+            try
+            {
+                var brokerageSymbol = GetSymbolMapper().GetBrokerageSymbol(symbol);
+                if (GetPublicApiClient() is BinanceFuturesRestApiClient futuresClient)
+                {
+                    return futuresClient.GetFundingRateHistory(brokerageSymbol, limit);
+                }
+
+                return new List<FundingRateRecord>();
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"{nameof(BinanceFuturesBrokerage)}.GetFundingRateHistory({symbol}): {ex.Message}");
+                return new List<FundingRateRecord>();
+            }
+        }
+
+        /// <summary>
+        /// <see cref="IFundingRateHistoryProvider"/> implementation: fetches minute-level premium index
+        /// history in <c>(startUtc, endUtc]</c> (oldest first) for Binance USD-M perpetual contracts.
+        /// Non-perpetual symbols return an empty list.
+        /// </summary>
+        public List<PremiumRecord> GetPremiumHistory(Symbol symbol, DateTime startUtc, DateTime endUtc)
+        {
+            if (symbol == null || symbol.SecurityType != SecurityType.CryptoFuture ||
+                !string.Equals(symbol.ID.Market, MarketName, StringComparison.OrdinalIgnoreCase))
+            {
+                return new List<PremiumRecord>();
+            }
+
+            try
+            {
+                var brokerageSymbol = GetSymbolMapper().GetBrokerageSymbol(symbol);
+                if (GetPublicApiClient() is BinanceFuturesRestApiClient futuresClient)
+                {
+                    return futuresClient.GetPremiumHistory(brokerageSymbol, startUtc, endUtc);
+                }
+
+                return new List<PremiumRecord>();
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"{nameof(BinanceFuturesBrokerage)}.GetPremiumHistory({symbol}): {ex.Message}");
+                return new List<PremiumRecord>();
+            }
         }
 
         /// <summary>

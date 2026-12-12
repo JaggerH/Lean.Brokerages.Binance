@@ -746,6 +746,9 @@ namespace QuantConnect.Brokerages.Binance
 
         private Timer _reconnectTimer;
         private Lazy<BinanceBaseRestApiClient> _apiClientLazy;
+        private string _restApiUrl;
+        private BinanceBaseRestApiClient _publicApiClient;
+        private readonly object _publicApiClientLock = new();
 
         private BrokerageConcurrentMessageHandler<WebSocketMessage> _messageHandler;
         private Dictionary<TickType, DataQueueHandlerSubscriptionManager> SubscriptionManagers { get; set; }
@@ -808,6 +811,38 @@ namespace QuantConnect.Brokerages.Binance
 
         protected BinanceBaseRestApiClient ApiClient => _apiClientLazy?.Value;
         protected string MarketName { get; set; }
+
+        /// <summary>
+        /// Returns the initialized symbol mapper, lazily creating one for <see cref="MarketName"/>
+        /// when a public read runs before <see cref="Initialize"/>.
+        /// </summary>
+        protected ISymbolMapper GetSymbolMapper()
+        {
+            return _symbolMapper ??= new SymbolPropertiesDatabaseSymbolMapper(MarketName ?? Market.Binance);
+        }
+
+        /// <summary>
+        /// Returns a REST client suitable for public read-only market-data endpoints without
+        /// triggering lazy authenticated initialization (<c>CreateListenKey</c>).
+        /// </summary>
+        protected BinanceBaseRestApiClient GetPublicApiClient()
+        {
+            if (_apiClientLazy?.IsValueCreated == true)
+            {
+                return ApiClient;
+            }
+
+            lock (_publicApiClientLock)
+            {
+                if (_publicApiClient == null)
+                {
+                    var rateLimiter = _webApiRateLimiter ??= GetRateLimiter(_job?.DeploymentTarget ?? DeploymentTarget.LocalPlatform);
+                    _publicApiClient = GetApiClient(GetSymbolMapper(), null, _restApiUrl, null, null, rateLimiter);
+                }
+
+                return _publicApiClient;
+            }
+        }
 
         /// <summary>
         /// Gets or sets the trade channel used for streaming trade information.
@@ -1470,6 +1505,11 @@ namespace QuantConnect.Brokerages.Binance
             {
                 ApiClient.DisposeSafely();
             }
+            lock (_publicApiClientLock)
+            {
+                _publicApiClient.DisposeSafely();
+                _publicApiClient = null;
+            }
             _webSocketRateLimiter.DisposeSafely();
             if (SubscriptionManagers != null)
             {
@@ -1524,6 +1564,7 @@ namespace QuantConnect.Brokerages.Binance
             _job = job;
             _algorithm = algorithm;
             _aggregator = aggregator;
+            _restApiUrl = restApiUrl;
             _webSocketBaseUrl = orderWsUrl;
             _messageHandler = new BrokerageConcurrentMessageHandler<WebSocketMessage>(OnUserMessage, ConcurrencyEnabled);
             _symbolMapper = new(marketName);

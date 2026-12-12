@@ -41,7 +41,7 @@ namespace QuantConnect.Brokerages.Binance
     /// product, because the same <c>BTCUSDT</c> arrives on both. Coin-margined reports are refused.
     /// </remarks>
     [BrokerageFactory(typeof(BinancePortfolioMarginBrokerageFactory))]
-    public class BinancePortfolioMarginBrokerage : BinanceBrokerage, IStructuralRejectionSource
+    public class BinancePortfolioMarginBrokerage : BinanceBrokerage, IStructuralRejectionSource, IFundingRateHistoryProvider
     {
         private static readonly SecurityType[] Products = { SecurityType.Crypto, SecurityType.CryptoFuture };
 
@@ -130,9 +130,80 @@ namespace QuantConnect.Brokerages.Binance
         protected override BinanceBaseRestApiClient GetApiClient(ISymbolMapper symbolMapper, ISecurityProvider securityProvider,
             string restApiUrl, string apiKey, string apiSecret, RateGate rateGate)
         {
-            restApiUrl ??= Config.Get("binance-pm-api-url", "https://papi.binance.com");
+            if (string.IsNullOrWhiteSpace(restApiUrl))
+            {
+                restApiUrl = Config.Get(BinancePortfolioMarginBrokerageFactory.PmApiUrlKey, "https://papi.binance.com");
+            }
+
+            var spotApiUrl = string.IsNullOrWhiteSpace(_spotApiUrl)
+                ? Config.Get(BinancePortfolioMarginBrokerageFactory.SpotApiUrlKey, "https://api.binance.com")
+                : _spotApiUrl;
+            var futuresApiUrl = string.IsNullOrWhiteSpace(_futuresApiUrl)
+                ? Config.Get(BinancePortfolioMarginBrokerageFactory.FuturesApiUrlKey, "https://fapi.binance.com")
+                : _futuresApiUrl;
+
             return new BinancePortfolioMarginRestApiClient(symbolMapper, securityProvider, apiKey, apiSecret,
-                restApiUrl, _spotApiUrl ?? "https://api.binance.com", _futuresApiUrl ?? "https://fapi.binance.com", rateGate);
+                restApiUrl, spotApiUrl, futuresApiUrl, rateGate);
+        }
+
+        /// <summary>
+        /// <see cref="IFundingRateHistoryProvider"/> implementation: fetches settled funding rate history
+        /// (newest first) for UM perpetual contracts via the configured public futures host (never papi).
+        /// Non-perpetual symbols (including spot) return an empty list.
+        /// </summary>
+        public List<FundingRateRecord> GetFundingRateHistory(Symbol symbol, int limit = 100)
+        {
+            if (symbol == null || symbol.SecurityType != SecurityType.CryptoFuture ||
+                !string.Equals(symbol.ID.Market, MarketName, StringComparison.OrdinalIgnoreCase))
+            {
+                return new List<FundingRateRecord>();
+            }
+
+            try
+            {
+                var brokerageSymbol = GetSymbolMapper().GetBrokerageSymbol(symbol);
+                if (GetPublicApiClient() is BinancePortfolioMarginRestApiClient pmClient)
+                {
+                    return pmClient.GetFundingRateHistory(brokerageSymbol, limit);
+                }
+
+                return new List<FundingRateRecord>();
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"{nameof(BinancePortfolioMarginBrokerage)}.GetFundingRateHistory({symbol}): {ex.Message}");
+                return new List<FundingRateRecord>();
+            }
+        }
+
+        /// <summary>
+        /// <see cref="IFundingRateHistoryProvider"/> implementation: fetches minute-level premium index
+        /// history in <c>(startUtc, endUtc]</c> (oldest first) for UM perpetual contracts via the configured
+        /// public futures host (never papi). Non-perpetual symbols return an empty list.
+        /// </summary>
+        public List<PremiumRecord> GetPremiumHistory(Symbol symbol, DateTime startUtc, DateTime endUtc)
+        {
+            if (symbol == null || symbol.SecurityType != SecurityType.CryptoFuture ||
+                !string.Equals(symbol.ID.Market, MarketName, StringComparison.OrdinalIgnoreCase))
+            {
+                return new List<PremiumRecord>();
+            }
+
+            try
+            {
+                var brokerageSymbol = GetSymbolMapper().GetBrokerageSymbol(symbol);
+                if (GetPublicApiClient() is BinancePortfolioMarginRestApiClient pmClient)
+                {
+                    return pmClient.GetPremiumHistory(brokerageSymbol, startUtc, endUtc);
+                }
+
+                return new List<PremiumRecord>();
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"{nameof(BinancePortfolioMarginBrokerage)}.GetPremiumHistory({symbol}): {ex.Message}");
+                return new List<PremiumRecord>();
+            }
         }
 
         /// <summary>papi: 6000 weight / minute per IP. 1000 per 10 s keeps a wide margin under it.</summary>
