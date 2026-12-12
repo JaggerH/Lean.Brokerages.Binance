@@ -216,7 +216,7 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>UM position mode. Hedge mode would reject every <c>positionSide=BOTH</c> order.</summary>
-        public bool IsDualSidePosition()
+        public virtual bool IsDualSidePosition()
         {
             var response = ExecuteRestRequestWithSignature(new RestRequest($"{ApiPrefix}/um/positionSide/dual", Method.GET));
             if (response.StatusCode != HttpStatusCode.OK)

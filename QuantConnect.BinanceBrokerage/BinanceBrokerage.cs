@@ -35,6 +35,7 @@ using System.Net.NetworkInformation;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using QuantConnect.Api;
 using RestSharp;
 using Timer = System.Timers.Timer;
@@ -50,7 +51,7 @@ namespace QuantConnect.Brokerages.Binance
     /// Binance brokerage implementation
     /// </summary>
     [BrokerageFactory(typeof(BinanceBrokerageFactory))]
-    public partial class BinanceBrokerage : BaseWebsocketsBrokerage, IDataQueueHandler, IClientOrderIdQuery
+    public partial class BinanceBrokerage : BaseWebsocketsBrokerage, IDataQueueHandler, IClientOrderIdQuery, IPrivateOrderStreamStatus
     {
         /// <summary>
         /// Spot <c>newClientOrderId</c>: max 36 chars. Charset out of measured error text, not
@@ -923,6 +924,84 @@ namespace QuantConnect.Brokerages.Binance
 
         #region IBrokerage
 
+        private readonly object _orderStreamStatusLock = new();
+        private long _orderStreamRevision;
+        private volatile bool _privateStreamReady;
+        private volatile bool _disposed;
+        private string _pendingUserStreamSubscribeId;
+        private TaskCompletionSource<bool> _subscribeAckTcs;
+        private DateTime? _orderStreamStatusUpdatedUtc;
+        private string _orderStreamStatusReason = "private order stream not connected";
+        private DateTime _lastUserMessageUtc;
+
+        /// <summary>
+        /// Maximum time <see cref="Connect(string)"/> waits for the WS-API <c>userDataStream.subscribe.*</c>
+        /// 200 ACK after the socket opens. Exposed internally so unit tests can keep timeouts tight.
+        /// </summary>
+        internal TimeSpan PrivateSubscribeAckTimeout { get; set; } = TimeSpan.FromSeconds(15);
+
+        /// <summary>
+        /// Current readiness evidence for this trading instance's private user data stream.
+        /// DQH-only instances (<c>_algorithm == null</c>) never authenticate a private stream and report
+        /// <see cref="PrivateOrderStreamReadiness.Unverified"/>; trading instances fail closed to
+        /// <see cref="PrivateOrderStreamReadiness.NotReady"/> unless the private socket is open and its
+        /// authentication/subscription has been confirmed for the current connection.
+        /// </summary>
+        public PrivateOrderStreamReadiness OrderStreamReadiness
+        {
+            get
+            {
+                if (IsDataQueueHandlerOnly)
+                {
+                    return PrivateOrderStreamReadiness.Unverified;
+                }
+
+                return !_disposed && _privateStreamReady && WebSocket?.IsOpen == true
+                    ? PrivateOrderStreamReadiness.Ready
+                    : PrivateOrderStreamReadiness.NotReady;
+            }
+        }
+
+        /// <summary>
+        /// Monotonic evidence revision, incremented whenever private-stream authentication or
+        /// subscription evidence is invalidated or the trading session is replaced.
+        /// </summary>
+        public long OrderStreamRevision => Interlocked.Read(ref _orderStreamRevision);
+
+        /// <summary>
+        /// UTC timestamp of the last private order stream readiness transition or invalidation.
+        /// </summary>
+        public DateTime? OrderStreamStatusUpdatedUtc
+        {
+            get
+            {
+                lock (_orderStreamStatusLock)
+                {
+                    return _orderStreamStatusUpdatedUtc;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Human-readable reason for the current private order stream readiness state.
+        /// </summary>
+        public string OrderStreamStatusReason
+        {
+            get
+            {
+                lock (_orderStreamStatusLock)
+                {
+                    return _orderStreamStatusReason;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Creates the WebSocket client used for the private user data stream. Virtual so offline
+        /// unit tests can inject a deterministic fake socket without reaching the network.
+        /// </summary>
+        protected virtual IWebSocket CreateWebSocket() => new WebSocketClientWrapper();
+
         /// <summary>
         /// Checks if the websocket connection is connected or in the process of connecting
         /// WebSocket is responsible for Binance UserData stream only.
@@ -946,7 +1025,7 @@ namespace QuantConnect.Brokerages.Binance
             // as a result we don't need to connect user data stream if BinanceBrokerage is used as DQH only
             // or until Algorithm is actually initialized
             ListenKey = ApiClient.CreateListenKey();
-            Connect(ApiClient.SessionId);
+            Connect(ApiClient.SessionId ?? ListenKey);
         }
 
         /// <summary>
@@ -990,10 +1069,12 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         public override void Disconnect()
         {
+            InvalidatePrivateOrderStream("disconnect requested");
+
             if (WebSocket?.IsOpen != true)
                 return;
 
-            _reconnectTimer.Stop();
+            _reconnectTimer?.Stop();
             WebSocket.Close();
         }
 
@@ -1498,6 +1579,9 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         public override void Dispose()
         {
+            _disposed = true;
+            InvalidatePrivateOrderStream("disposed");
+
             _keepAliveTimer.DisposeSafely();
             _accountPollTimer.DisposeSafely();
             _reconnectTimer.DisposeSafely();
@@ -1560,7 +1644,7 @@ namespace QuantConnect.Brokerages.Binance
             // (HttpClient)null, not bare null: the IRestClient overload still exists but is deprecated,
             // and a bare null is ambiguous between the two. Binance builds its own REST calls, so
             // either overload would do nothing here - pinning to HttpClient avoids the deprecated path.
-            base.Initialize(orderWsUrl, new WebSocketClientWrapper(), (System.Net.Http.HttpClient)null, apiKey, apiSecret);
+            base.Initialize(orderWsUrl, CreateWebSocket(), (System.Net.Http.HttpClient)null, apiKey, apiSecret);
             _job = job;
             _algorithm = algorithm;
             _aggregator = aggregator;
@@ -1607,26 +1691,61 @@ namespace QuantConnect.Brokerages.Binance
                         ListenKey = apiClient.CreateListenKey();
                         _keepAliveTimer.Elapsed += (s, e) =>
                         {
-                            if (apiClient.SessionKeepAlive() && ListenKeyChannel != null)
+                            var keepAliveSucceeded = false;
+                            try
                             {
-                                // The only periodic liveness probe this venue has: the user stream
-                                // pushes nothing while the account is quiet, so silence there is not
-                                // death. The adjudicator's threshold for a channel is 2x its timer,
-                                // which is why the channel name has to follow the mode's interval.
-                                BrokerageDataService.Instance.RecordChannelHeartbeat(MarketName, ListenKeyChannel);
+                                keepAliveSucceeded = apiClient.SessionKeepAlive();
                             }
+                            catch (Exception ex)
+                            {
+                                Log.Error($"BinanceBrokerage._keepAliveTimer: {MarketName} SessionKeepAlive threw: {ex.Message}");
+                            }
+
+                            if (keepAliveSucceeded)
+                            {
+                                if (ListenKeyChannel != null)
+                                {
+                                    // The only periodic liveness probe this venue has: the user stream
+                                    // pushes nothing while the account is quiet, so silence there is not
+                                    // death. The adjudicator's threshold for a channel is 2x its timer,
+                                    // which is why the channel name has to follow the mode's interval.
+                                    BrokerageDataService.Instance.RecordChannelHeartbeat(MarketName, ListenKeyChannel);
+                                }
+                            }
+                            else if (_connectionMode == BinanceConnectionMode.StandardListenKey)
+                            {
+                                InvalidatePrivateOrderStream("listenKey keep-alive failed", clearListenKey: true);
+                                OnListenKeyExpired();
+                                return;
+                            }
+                            else if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
+                            {
+                                InvalidatePrivateOrderStream("cross-margin listenToken keep-alive failed", clearListenKey: true);
+                                return;
+                            }
+
                             // Use for BinanceCrossMargin because it uses the same endpoint as spot trading but still requires a listen key for user data stream
                             if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
                             {
                                 // SessionKeepAlive() calls CreateListenKey() which produces a fresh token stored in apiClient.SessionId.
                                 // Sync ListenKey so that any subsequent WebSocket.Open sends the current valid token.
                                 ListenKey = apiClient.SessionId;
-                                WebSocket.Send(new Messages.SubscribeListenToken(apiClient.SessionId).ToJson());
+                                if (string.IsNullOrEmpty(ListenKey))
+                                {
+                                    InvalidatePrivateOrderStream("cross-margin listenToken refresh returned empty token", clearListenKey: true);
+                                }
+                                else
+                                {
+                                    SendTrackedUserStreamSubscribe(
+                                        new Messages.SubscribeListenToken(ListenKey),
+                                        "refreshing userDataStream.subscribe.listenToken",
+                                        resetReadiness: false);
+                                }
                             }
                         };
                     }
 
-                    Connect(apiClient.SessionId);
+                    Connect(apiClient.SessionId ?? ListenKey);
 
                     // Every mode, WsApiSignature included: this is the one probe that does not
                     // depend on how the private stream authenticates.
@@ -1646,30 +1765,9 @@ namespace QuantConnect.Brokerages.Binance
                 Interval = 30 * 60 * 1000
             };
 
-            WebSocket.Open += (s, e) =>
-            {
-                // The socket just opened on a fresh listen key — that is a probe result too, and it
-                // is the first one: without it the channel looks dead until the first keep-alive fires.
-                // Null in WsApiSignature mode, where there is no listen key to probe: see ListenKeyChannel.
-                if (ListenKeyChannel != null)
-                {
-                    BrokerageDataService.Instance.RecordChannelHeartbeat(MarketName, ListenKeyChannel);
-                }
-                _keepAliveTimer.Start();
-                if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
-                {
-                    WebSocket.Send(new Messages.SubscribeListenToken(ListenKey).ToJson());
-                }
-                else if (_connectionMode == BinanceConnectionMode.WsApiSignature)
-                {
-                    WebSocket.Send(new Messages.SubscribeSignature(ApiKey, ApiSecret).ToJson());
-                }
-            };
-            WebSocket.Closed += (s, e) =>
-            {
-                ApiClient.StopSession();
-                _keepAliveTimer.Stop();
-            };
+            WebSocket.Open += OnPrivateWebSocketOpen;
+            WebSocket.Error += OnPrivateWebSocketError;
+            WebSocket.Closed += OnPrivateWebSocketClosed;
 
             // A single connection to stream.binance.com is only valid for 24 hours; expect to be disconnected at the 24 hour mark
             // Source: https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md#general-wss-information
@@ -1851,6 +1949,242 @@ namespace QuantConnect.Brokerages.Binance
             }
         }
 
+        private void OnPrivateWebSocketOpen(object sender, EventArgs e)
+        {
+            // A new transport connection is new evidence: invalidate prior session state and
+            // increment OrderStreamRevision so CompositeBrokerage never treats a reconnect as
+            // an uninterrupted session.
+            InvalidatePrivateOrderStream("private user data websocket opened");
+
+            if (IsDataQueueHandlerOnly || _disposed)
+            {
+                return;
+            }
+
+            // The socket just opened on a fresh listen key — that is a probe result too, and it
+            // is the first one: without it the channel looks dead until the first keep-alive fires.
+            // Null in WsApiSignature mode, where there is no listen key to probe: see ListenKeyChannel.
+            if (ListenKeyChannel != null)
+            {
+                BrokerageDataService.Instance.RecordChannelHeartbeat(MarketName, ListenKeyChannel);
+            }
+
+            _keepAliveTimer?.Start();
+
+            if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
+            {
+                if (string.IsNullOrEmpty(ListenKey))
+                {
+                    UpdateOrderStreamStatus("cross-margin listenToken missing on websocket open");
+                    return;
+                }
+
+                SendTrackedUserStreamSubscribe(
+                    new Messages.SubscribeListenToken(ListenKey),
+                    "awaiting userDataStream.subscribe.listenToken confirmation");
+            }
+            else if (_connectionMode == BinanceConnectionMode.WsApiSignature)
+            {
+                SendTrackedUserStreamSubscribe(
+                    new Messages.SubscribeSignature(ApiKey, ApiSecret),
+                    "awaiting userDataStream.subscribe.signature confirmation");
+            }
+            else
+            {
+                // StandardListenKey (Futures, Portfolio Margin, US, classic Spot):
+                // The listenKey obtained via authenticated REST is embedded in the WS URL itself;
+                // once the socket opens with a valid listenKey, the private stream is ready.
+                if (string.IsNullOrEmpty(ListenKey))
+                {
+                    UpdateOrderStreamStatus("listenKey missing on websocket open");
+                    return;
+                }
+
+                if (WebSocket?.IsOpen == true)
+                {
+                    MarkPrivateOrderStreamReady("listenKey private user data stream opened");
+                }
+                else
+                {
+                    UpdateOrderStreamStatus("private user data websocket is not open");
+                }
+            }
+        }
+
+        private void OnPrivateWebSocketError(object sender, WebSocketError e)
+        {
+            var reason = string.IsNullOrWhiteSpace(e?.Message)
+                ? "private user data websocket error"
+                : $"private user data websocket error: {e.Message}";
+            InvalidatePrivateOrderStream(reason);
+        }
+
+        private void OnPrivateWebSocketClosed(object sender, WebSocketCloseData e)
+        {
+            var reason = string.IsNullOrWhiteSpace(e?.Reason)
+                ? "private user data websocket closed"
+                : $"private user data websocket closed: {e.Reason}";
+            InvalidatePrivateOrderStream(reason);
+
+            if (_apiClientLazy?.IsValueCreated == true)
+            {
+                try
+                {
+                    ApiClient.StopSession();
+                }
+                catch (Exception ex)
+                {
+                    Log.Error($"BinanceBrokerage.OnPrivateWebSocketClosed(): {MarketName} StopSession failed: {ex.Message}");
+                }
+
+                if (_connectionMode == BinanceConnectionMode.StandardListenKey && string.IsNullOrEmpty(ApiClient.SessionId))
+                {
+                    _listenKey = null;
+                }
+            }
+
+            _keepAliveTimer?.Stop();
+        }
+
+        private void SendTrackedUserStreamSubscribe(Messages.BaseSubscribe subscribeRequest, string waitingReason, bool resetReadiness = true)
+        {
+            lock (_orderStreamStatusLock)
+            {
+                if (resetReadiness)
+                {
+                    _privateStreamReady = false;
+                }
+                _pendingUserStreamSubscribeId = subscribeRequest.Id;
+                _subscribeAckTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _orderStreamStatusUpdatedUtc = DateTime.UtcNow;
+                _orderStreamStatusReason = waitingReason;
+            }
+
+            RecordPrivateSession(waitingReason);
+
+            try
+            {
+                WebSocket.Send(subscribeRequest.ToJson());
+            }
+            catch (Exception ex)
+            {
+                InvalidatePrivateOrderStream($"failed to send userDataStream subscribe: {ex.Message}");
+                throw;
+            }
+        }
+
+        internal void MarkPrivateOrderStreamReady(string reason, string expectedPendingId = null)
+        {
+            TaskCompletionSource<bool> tcsToComplete = null;
+            bool becameReady;
+
+            lock (_orderStreamStatusLock)
+            {
+                if (IsDataQueueHandlerOnly || _disposed || WebSocket?.IsOpen != true)
+                {
+                    return;
+                }
+
+                if (expectedPendingId != null &&
+                    !string.Equals(_pendingUserStreamSubscribeId, expectedPendingId, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                becameReady = !_privateStreamReady;
+                _privateStreamReady = true;
+                if (expectedPendingId != null)
+                {
+                    _pendingUserStreamSubscribeId = null;
+                }
+                _orderStreamStatusUpdatedUtc = DateTime.UtcNow;
+                _orderStreamStatusReason = reason;
+                tcsToComplete = _subscribeAckTcs;
+            }
+
+            tcsToComplete?.TrySetResult(true);
+
+            if (becameReady)
+            {
+                Log.Trace($"BinanceBrokerage: {MarketName} private order stream Ready (revision {OrderStreamRevision}): {reason}");
+            }
+            RecordPrivateSession(reason);
+        }
+
+        internal void InvalidatePrivateOrderStream(string reason, bool clearListenKey = false)
+        {
+            TaskCompletionSource<bool> tcsToCancel;
+            bool wasReady;
+            long revision;
+
+            lock (_orderStreamStatusLock)
+            {
+                wasReady = _privateStreamReady;
+                _privateStreamReady = false;
+                _pendingUserStreamSubscribeId = null;
+                if (clearListenKey)
+                {
+                    _listenKey = null;
+                }
+                revision = Interlocked.Increment(ref _orderStreamRevision);
+                _orderStreamStatusUpdatedUtc = DateTime.UtcNow;
+                _orderStreamStatusReason = reason;
+                tcsToCancel = _subscribeAckTcs;
+                _subscribeAckTcs = null;
+            }
+
+            tcsToCancel?.TrySetResult(false);
+
+            if (!IsDataQueueHandlerOnly)
+            {
+                if (wasReady)
+                {
+                    Log.Trace($"BinanceBrokerage: {MarketName} private order stream invalidated (revision {revision}): {reason}");
+                }
+                RecordPrivateSession(reason);
+            }
+        }
+
+        private void UpdateOrderStreamStatus(string reason)
+        {
+            lock (_orderStreamStatusLock)
+            {
+                _orderStreamStatusUpdatedUtc = DateTime.UtcNow;
+                _orderStreamStatusReason = reason;
+            }
+
+            RecordPrivateSession(reason);
+        }
+
+        private void RecordPrivateSession(string reason)
+        {
+            if (IsDataQueueHandlerOnly || string.IsNullOrEmpty(MarketName))
+            {
+                return;
+            }
+
+            var isReady = OrderStreamReadiness == PrivateOrderStreamReadiness.Ready;
+            var channel = _connectionMode switch
+            {
+                BinanceConnectionMode.WsApiSignature => "userDataStream.subscribe.signature",
+                BinanceConnectionMode.CrossMarginToken => "userDataStream.subscribe.listenToken",
+                _ => "userDataStream.listenKey"
+            };
+            var subscribedChannels = isReady ? new[] { channel } : Array.Empty<string>();
+            var observedUtc = OrderStreamStatusUpdatedUtc ?? DateTime.UtcNow;
+
+            BrokerageDataService.Instance.RecordPrivateSession(
+                MarketName,
+                new BrokerageDataService.PrivateSessionStatus(
+                    observedUtc,
+                    WebSocket?.IsOpen == true,
+                    isReady,
+                    subscribedChannels,
+                    isReady,
+                    _lastUserMessageUtc,
+                    reason));
+        }
+
         /// <summary>
         /// Force reconnect websocket
         /// </summary>
@@ -1858,7 +2192,7 @@ namespace QuantConnect.Brokerages.Binance
         {
             Log.Trace("BinanceBrokerage.Connect(): Connecting...");
 
-            _reconnectTimer.Start();
+            _reconnectTimer?.Start();
 
             var url = _connectionMode == BinanceConnectionMode.StandardListenKey
                 ? $"{_webSocketBaseUrl}/{sessionId}"
@@ -1866,6 +2200,28 @@ namespace QuantConnect.Brokerages.Binance
             WebSocket.Initialize(url);
 
             ConnectSync();
+
+            if (!IsDataQueueHandlerOnly &&
+                (_connectionMode == BinanceConnectionMode.WsApiSignature ||
+                 _connectionMode == BinanceConnectionMode.CrossMarginToken))
+            {
+                Task<bool> ackTask;
+                lock (_orderStreamStatusLock)
+                {
+                    ackTask = _subscribeAckTcs?.Task;
+                }
+
+                if (ackTask != null && !_privateStreamReady)
+                {
+                    var settled = ackTask.Wait(PrivateSubscribeAckTimeout);
+                    if (!settled || !_privateStreamReady)
+                    {
+                        var reason = OrderStreamStatusReason;
+                        Log.Error($"BinanceBrokerage.Connect(): {MarketName} private userDataStream subscribe was not confirmed " +
+                                  $"within {PrivateSubscribeAckTimeout.TotalSeconds:0.#}s (reason: {reason}); order stream stays NotReady.");
+                    }
+                }
+            }
         }
 
         private class ModulesReadLicenseRead : Api.RestResponse

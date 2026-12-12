@@ -35,6 +35,7 @@ namespace QuantConnect.Brokerages.Binance.Messages
         [JsonProperty(PropertyName = "symbol")]
         public string Name { get; set; }
 
+        public string Status { get; set; }
         public string BaseAsset { get; set; }
         public string QuoteAsset { get; set; }
         public string ContractType { get; set; }

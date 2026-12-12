@@ -86,7 +86,7 @@ namespace QuantConnect.Brokerages.Binance
             // Signed GET: Binance requires the parameters in the query string AND the signature
             // computed over that exact string, so the query is assembled here rather than handed to
             // ExecuteRestRequestWithSignature, which signs only "timestamp=...".
-            var query = $"asset={asset}&timestamp={GetNonce()}";
+            var query = $"asset={Uri.EscapeDataString(asset)}&timestamp={GetNonce()}";
             var request = new RestRequest($"{ApiPrefix}/maxBorrowable?{query}&signature={AuthenticationToken(query)}", Method.GET);
             request.AddHeader(KeyHeader, ApiKey);
 

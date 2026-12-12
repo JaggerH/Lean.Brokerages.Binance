@@ -57,12 +57,22 @@ namespace QuantConnect.Brokerages.Binance
                 }
 
                 var obj = JObject.Parse(e.Message);
+                _lastUserMessageUtc = DateTime.UtcNow;
 
                 var objError = obj["error"];
                 if (objError != null)
                 {
                     var error = objError.ToObject<ErrorMessage>();
+                    if (!IsDataQueueHandlerOnly)
+                    {
+                        InvalidatePrivateOrderStream($"user data stream error ({error?.Code}): {error?.Message}");
+                    }
                     OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Error, error.Code, error.Message));
+                    return;
+                }
+
+                if (TryHandleUserStreamSubscribeResponse(obj))
+                {
                     return;
                 }
 
@@ -70,7 +80,16 @@ namespace QuantConnect.Brokerages.Binance
                 // refused. Only a fresh key (Connect() creates one) brings the private stream back.
                 if (obj["e"]?.Value<string>() == "listenKeyExpired")
                 {
+                    InvalidatePrivateOrderStream("listenKey expired", clearListenKey: true);
                     OnListenKeyExpired();
+                    return;
+                }
+
+                if (obj["e"]?.Value<string>() == "eventStreamTerminated" ||
+                    obj["event"]?["e"]?.Value<string>() == "eventStreamTerminated")
+                {
+                    InvalidatePrivateOrderStream("user data event stream terminated");
+                    Log.Error($"BinanceBrokerage.OnUserMessage(): {MarketName} received eventStreamTerminated; private order stream marked NotReady.");
                     return;
                 }
 
@@ -114,6 +133,60 @@ namespace QuantConnect.Brokerages.Binance
                 OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Error, -1, $"Parsing wss message failed. Data: {e.Message} Exception: {exception}"));
                 throw;
             }
+        }
+
+        /// <summary>
+        /// Handles Binance WS-API v3 acknowledgments for <c>userDataStream.subscribe.signature</c>
+        /// and <c>userDataStream.subscribe.listenToken</c>. Only an exact request <c>id</c> match
+        /// with <c>status == 200</c> promotes the private stream to <see cref="PrivateOrderStreamReadiness.Ready"/>.
+        /// </summary>
+        private bool TryHandleUserStreamSubscribeResponse(JObject obj)
+        {
+            var id = obj["id"]?.Value<string>();
+            var statusToken = obj["status"];
+            if (string.IsNullOrEmpty(id) || statusToken == null || statusToken.Type != JTokenType.Integer)
+            {
+                return false;
+            }
+
+            string pendingId;
+            lock (_orderStreamStatusLock)
+            {
+                pendingId = _pendingUserStreamSubscribeId;
+            }
+
+            if (string.IsNullOrEmpty(pendingId) || !string.Equals(id, pendingId, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var status = statusToken.Value<int>();
+            var methodLabel = _connectionMode == BinanceConnectionMode.CrossMarginToken
+                ? "userDataStream.subscribe.listenToken"
+                : "userDataStream.subscribe.signature";
+
+            if (status == 200)
+            {
+                var subscriptionId = obj["result"]?["subscriptionId"]?.ToString();
+                var reason = string.IsNullOrEmpty(subscriptionId)
+                    ? $"{methodLabel} confirmed (status=200)"
+                    : $"{methodLabel} confirmed (status=200, subscriptionId={subscriptionId})";
+
+                if (!IsDataQueueHandlerOnly && !_disposed && WebSocket?.IsOpen == true)
+                {
+                    MarkPrivateOrderStreamReady(reason, expectedPendingId: id);
+                }
+                else
+                {
+                    InvalidatePrivateOrderStream($"{methodLabel} ACK arrived while socket was not open");
+                }
+            }
+            else
+            {
+                InvalidatePrivateOrderStream($"{methodLabel} rejected (status={status})");
+            }
+
+            return true;
         }
 
         /// <summary>

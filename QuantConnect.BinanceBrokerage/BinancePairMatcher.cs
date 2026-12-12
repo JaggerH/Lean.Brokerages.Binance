@@ -91,47 +91,55 @@ namespace QuantConnect.Brokerages.Binance
         public const decimal DefaultMinVolumeUsdt = 300000m;
 
         /// <summary>
-        /// Config key for the Spot endpoint this class reads 24h volume from.
+        /// Explicit override config key for the Spot endpoint this class reads exchangeInfo and 24h volume from.
         /// </summary>
         public const string SpotRestApiUrlKeyName = "binance-pair-matcher-api-url";
 
         /// <summary>
-        /// Config key for the Futures endpoint this class reads 24h volume from.
+        /// Explicit override config key for the Futures endpoint this class reads exchangeInfo and 24h volume from.
         /// </summary>
         public const string FuturesRestApiUrlKeyName = "binance-pair-matcher-fapi-url";
 
+        private const string DefaultSpotRestApiUrl = "https://api.binance.com";
+        private const string DefaultFuturesRestApiUrl = "https://fapi.binance.com";
+
         /// <summary>
-        /// Binance Spot REST endpoint the 24h volume filter reads from.
+        /// Binance Spot REST endpoint used for active-symbol and 24h volume filtering.
+        /// Resolution order:
+        /// <c>binance-pair-matcher-api-url</c> (explicit override) →
+        /// <c>binance-api-url</c> →
+        /// <c>binance-spot-api-url</c> →
+        /// <c>https://api.binance.com</c>.
         /// </summary>
         /// <remarks>
-        /// Deliberately its OWN config key rather than reusing the trading endpoint
-        /// (<c>binance-api-url</c>), and deliberately defaulting to production even when the
-        /// algorithm trades against a demo account.
-        ///
-        /// 24h ticker statistics are public market data - no key is sent and no account is
-        /// touched - and the demo endpoint's copy of them is not usable for universe selection.
-        /// Measured 2026-08-02 against both endpoints: identical symbol lists (3673 each) and
-        /// matching last prices, but only 1953 symbols report a non-zero quoteVolume on demo
-        /// versus 3061 in production. At <see cref="DefaultMinVolumeUsdt"/> that is 1515 pairs
-        /// passing the filter in production against 921 on demo - 621 real pairs silently
-        /// dropped, with many reporting a flat 0 (1INCHBUSD: 401232 production, 0 demo).
-        ///
-        /// Following the trading endpoint would therefore trade one silent failure for another:
-        /// instead of unexpectedly reaching production, a demo run would quietly select from a
-        /// universe 40% smaller and differently composed. Point these keys at a demo host only
-        /// if you specifically want that.
+        /// Following the active environment's trading host ensures testnet/demo runs only select
+        /// pairs that actually exist and trade on that demo host (preventing production-only
+        /// ghost symbols that never emit quotes on Demo WebSockets), while production runs
+        /// continue to hit <c>https://api.binance.com</c> by default.
         /// </remarks>
-        internal static string SpotRestApiUrl => Resolve(SpotRestApiUrlKeyName, "https://api.binance.com");
+        internal static string SpotRestApiUrl => Resolve(
+            DefaultSpotRestApiUrl,
+            SpotRestApiUrlKeyName,
+            "binance-api-url",
+            BinancePortfolioMarginBrokerageFactory.SpotApiUrlKey);
 
         /// <summary>
-        /// Binance Futures REST endpoint the 24h volume filter reads from.
-        /// See <see cref="SpotRestApiUrl"/> for why this defaults to production.
+        /// Binance UM Futures REST endpoint used for active-symbol and 24h volume filtering.
+        /// Resolution order:
+        /// <c>binance-pair-matcher-fapi-url</c> (explicit override) →
+        /// <c>binance-fapi-url</c> →
+        /// <c>binance-futures-api-url</c> →
+        /// <c>https://fapi.binance.com</c>.
         /// </summary>
-        internal static string FuturesRestApiUrl => Resolve(FuturesRestApiUrlKeyName, "https://fapi.binance.com");
+        internal static string FuturesRestApiUrl => Resolve(
+            DefaultFuturesRestApiUrl,
+            FuturesRestApiUrlKeyName,
+            BinanceFuturesBrokerageFactory.ApiUrlKeyName,
+            BinancePortfolioMarginBrokerageFactory.FuturesApiUrlKey);
 
         /// <summary>
-        /// Reads an endpoint from config, falling back to <paramref name="fallback"/> when the key
-        /// is absent OR present but blank.
+        /// Reads the first non-blank endpoint from <paramref name="keys"/> in priority order,
+        /// falling back to <paramref name="fallback"/> when every key is absent or blank.
         /// </summary>
         /// <remarks>
         /// The blank case is not hypothetical: config.json carries empty-string placeholders for
@@ -140,27 +148,73 @@ namespace QuantConnect.Brokerages.Binance
         /// would hand RestClient an empty base URL - a failure that surfaces as "no pairs matched"
         /// rather than as a configuration error.
         /// </remarks>
-        private static string Resolve(string key, string fallback)
+        private static string Resolve(string fallback, params string[] keys)
         {
-            var configured = Config.Get(key, fallback);
-            return string.IsNullOrWhiteSpace(configured) ? fallback : configured;
+            foreach (var key in keys)
+            {
+                var configured = Config.Get(key, string.Empty);
+                if (!string.IsNullOrWhiteSpace(configured))
+                {
+                    return configured.Trim();
+                }
+            }
+
+            return fallback;
         }
 
         /// <summary>
-        /// Gets regular crypto Spot-Future pairs with dual-leg volume filtering
-        /// Both Spot and Futures must meet minimum volume threshold
+        /// Gets regular crypto Spot-Future pairs with active-listing intersection and dual-leg volume filtering.
+        /// Both Spot and UM Futures must be actively trading in the configured environment and meet the minimum volume threshold.
         /// </summary>
         /// <param name="minVolumeUsdt">Minimum 24h USDT volume threshold</param>
-        /// <returns>List of SymbolPair sorted by combined volume descending</returns>
+        /// <returns>List of SymbolPair sorted by volume descending</returns>
         public static List<SymbolPair> GetSpotFuturePairs(
             decimal minVolumeUsdt = DefaultMinVolumeUsdt)
+        {
+            return GetSpotFuturePairs(minVolumeUsdt, SpotRestApiUrl, FuturesRestApiUrl);
+        }
+
+        /// <summary>
+        /// Gets regular crypto Spot-Future pairs using explicit Spot and UM Futures REST base URLs.
+        /// </summary>
+        /// <param name="minVolumeUsdt">Minimum 24h USDT volume threshold</param>
+        /// <param name="spotRestApiUrl">Spot REST base URL (falls back to <see cref="SpotRestApiUrl"/> when blank)</param>
+        /// <param name="futuresRestApiUrl">UM Futures REST base URL (falls back to <see cref="FuturesRestApiUrl"/> when blank)</param>
+        /// <returns>List of SymbolPair sorted by volume descending</returns>
+        public static List<SymbolPair> GetSpotFuturePairs(
+            decimal minVolumeUsdt,
+            string spotRestApiUrl,
+            string futuresRestApiUrl)
+        {
+            var resolvedSpotUrl = string.IsNullOrWhiteSpace(spotRestApiUrl) ? SpotRestApiUrl : spotRestApiUrl.Trim();
+            var resolvedFuturesUrl = string.IsNullOrWhiteSpace(futuresRestApiUrl) ? FuturesRestApiUrl : futuresRestApiUrl.Trim();
+
+            return GetSpotFuturePairs(
+                minVolumeUsdt,
+                GetAllSpotFuturePairsInternal,
+                () => GetSpotTickers(resolvedSpotUrl),
+                () => GetFuturesTickers(resolvedFuturesUrl),
+                () => GetActiveSpotSymbols(resolvedSpotUrl),
+                () => GetActiveFuturesSymbols(resolvedFuturesUrl));
+        }
+
+        /// <summary>
+        /// Injectable core used by <see cref="GetSpotFuturePairs(decimal, string, string)"/> and offline unit tests.
+        /// </summary>
+        internal static List<SymbolPair> GetSpotFuturePairs(
+            decimal minVolumeUsdt,
+            Func<List<SymbolPair>> candidatePairsProvider,
+            Func<PriceChangeStatistics[]> spotTickersProvider,
+            Func<PriceChangeStatistics[]> futuresTickersProvider,
+            Func<HashSet<string>> activeSpotSymbolsProvider = null,
+            Func<HashSet<string>> activeFuturesSymbolsProvider = null)
         {
             try
             {
                 Log.Trace($"BinancePairMatcher.GetSpotFuturePairs(): Starting with minVolume={minVolumeUsdt} USDT");
 
                 // Get all spot-future pairs from database
-                var allPairs = GetAllSpotFuturePairsInternal();
+                var allPairs = candidatePairsProvider?.Invoke() ?? new List<SymbolPair>();
                 if (allPairs.Count == 0)
                 {
                     Log.Trace("BinancePairMatcher.GetSpotFuturePairs(): No spot-future pairs found in database");
@@ -169,10 +223,16 @@ namespace QuantConnect.Brokerages.Binance
 
                 Log.Trace($"BinancePairMatcher.GetSpotFuturePairs(): Found {allPairs.Count} pairs in database");
 
-                // Apply volume filter (both legs must meet threshold)
-                var filteredPairs = FilterByVolume(allPairs, minVolumeUsdt);
+                // Apply active-listing intersection and dual-leg volume filter
+                var filteredPairs = FilterByVolume(
+                    allPairs,
+                    minVolumeUsdt,
+                    spotTickersProvider?.Invoke(),
+                    futuresTickersProvider?.Invoke(),
+                    activeSpotSymbolsProvider?.Invoke(),
+                    activeFuturesSymbolsProvider?.Invoke());
 
-                Log.Trace($"BinancePairMatcher.GetSpotFuturePairs(): {filteredPairs.Count} pairs passed volume filter");
+                Log.Trace($"BinancePairMatcher.GetSpotFuturePairs(): {filteredPairs.Count} pairs passed active-listing & volume filter");
 
                 return filteredPairs;
             }
@@ -217,28 +277,23 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
-        /// Filters SymbolPairs by volume threshold
-        /// Both Spot and Futures legs must meet the minimum volume threshold
+        /// Filters SymbolPairs by active trading status (Spot ∩ UM Futures) and volume threshold.
+        /// Both Spot and Futures legs must be actively trading in the target environment and meet the minimum volume threshold.
         /// </summary>
-        /// <param name="pairs">List of SymbolPairs to filter</param>
-        /// <param name="minVolumeUsdt">Minimum 24h USDT volume threshold</param>
-        /// <returns>Filtered list of SymbolPairs with volume data, sorted by volume descending</returns>
         private static List<SymbolPair> FilterByVolume(
             List<SymbolPair> pairs,
-            decimal minVolumeUsdt)
+            decimal minVolumeUsdt,
+            PriceChangeStatistics[] spotTickerArray,
+            PriceChangeStatistics[] futuresTickerArray,
+            HashSet<string> activeSpotSymbols,
+            HashSet<string> activeFuturesSymbols)
         {
-            // Fetch tickers for volume data
-            var spotTickers = GetSpotTickers()?
-                .Where(t => !string.IsNullOrEmpty(t.Symbol))
-                .ToDictionary(t => t.Symbol, t => t);
+            var spotTickers = IndexTickers(spotTickerArray);
+            var futuresTickers = IndexTickers(futuresTickerArray);
 
-            var futuresTickers = GetFuturesTickers()?
-                .Where(t => !string.IsNullOrEmpty(t.Symbol))
-                .ToDictionary(t => t.Symbol, t => t);
-
-            if (spotTickers == null && futuresTickers == null)
+            if (spotTickers == null || futuresTickers == null)
             {
-                Log.Error("BinancePairMatcher.FilterByVolume(): Failed to fetch any tickers");
+                Log.Error("BinancePairMatcher.FilterByVolume(): Failed to fetch Spot or Futures 24h tickers");
                 return new List<SymbolPair>();
             }
 
@@ -253,11 +308,18 @@ namespace QuantConnect.Brokerages.Binance
                 {
                     // Binance brokerage symbol format is same as LEAN (e.g., BTCUSDT)
                     var binanceSymbol = symbol.Value;
-                    var tickers = symbol.SecurityType == SecurityType.CryptoFuture
-                        ? futuresTickers
-                        : spotTickers;
+                    var isFutures = symbol.SecurityType == SecurityType.CryptoFuture;
 
-                    if (tickers?.TryGetValue(binanceSymbol, out var ticker) == true &&
+                    var activeSymbols = isFutures ? activeFuturesSymbols : activeSpotSymbols;
+                    if (activeSymbols != null && !activeSymbols.Contains(binanceSymbol))
+                    {
+                        allLegsQualified = false;
+                        break;
+                    }
+
+                    var tickers = isFutures ? futuresTickers : spotTickers;
+
+                    if (tickers.TryGetValue(binanceSymbol, out var ticker) &&
                         !string.IsNullOrEmpty(ticker.QuoteVolume) &&
                         decimal.TryParse(ticker.QuoteVolume, NumberStyles.Any, CultureInfo.InvariantCulture, out var volume))
                     {
@@ -270,7 +332,7 @@ namespace QuantConnect.Brokerages.Binance
                     }
                     else
                     {
-                        // No ticker data available for this symbol
+                        // No ticker data available for this symbol in this environment
                         allLegsQualified = false;
                         break;
                     }
@@ -289,21 +351,137 @@ namespace QuantConnect.Brokerages.Binance
                 .ToList();
         }
 
+        private static Dictionary<string, PriceChangeStatistics> IndexTickers(PriceChangeStatistics[] tickers)
+        {
+            if (tickers == null)
+            {
+                return null;
+            }
+
+            var result = new Dictionary<string, PriceChangeStatistics>(StringComparer.Ordinal);
+            foreach (var ticker in tickers)
+            {
+                if (!string.IsNullOrEmpty(ticker?.Symbol))
+                {
+                    result[ticker.Symbol] = ticker;
+                }
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// Extracts actively trading Spot symbols (<c>status == "TRADING"</c>) from a Spot <c>exchangeInfo</c> payload.
+        /// </summary>
+        internal static HashSet<string> ParseActiveSpotSymbols(ExchangeInfo info)
+        {
+            if (info?.Symbols == null)
+            {
+                return null;
+            }
+
+            var active = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var symbol in info.Symbols)
+            {
+                if (!string.IsNullOrEmpty(symbol?.Name) &&
+                    string.Equals(symbol.Status, "TRADING", StringComparison.OrdinalIgnoreCase))
+                {
+                    active.Add(symbol.Name);
+                }
+            }
+            return active;
+        }
+
+        /// <summary>
+        /// Extracts actively trading UM Futures perpetual symbols (<c>status == "TRADING"</c> and perpetual contract type)
+        /// from a Futures <c>exchangeInfo</c> payload.
+        /// </summary>
+        internal static HashSet<string> ParseActiveFuturesSymbols(ExchangeInfo info)
+        {
+            if (info?.Symbols == null)
+            {
+                return null;
+            }
+
+            var active = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var symbol in info.Symbols)
+            {
+                if (!string.IsNullOrEmpty(symbol?.Name) &&
+                    string.Equals(symbol.Status, "TRADING", StringComparison.OrdinalIgnoreCase) &&
+                    (string.IsNullOrEmpty(symbol.ContractType) || BinanceExchangeInfoParser.IsPerpetual(symbol.ContractType)))
+                {
+                    active.Add(symbol.Name);
+                }
+            }
+            return active;
+        }
+
+        /// <summary>
+        /// Gets active trading symbols from Binance Spot <c>/api/v3/exchangeInfo</c>.
+        /// </summary>
+        private static HashSet<string> GetActiveSpotSymbols(string spotRestApiUrl)
+        {
+            try
+            {
+                var client = new RestClient(spotRestApiUrl);
+                var request = new RestRequest("/api/v3/exchangeInfo", Method.GET);
+                var response = client.Execute(request);
+
+                if (response.StatusCode != HttpStatusCode.OK || string.IsNullOrEmpty(response.Content))
+                {
+                    Log.Error($"BinancePairMatcher.GetActiveSpotSymbols({spotRestApiUrl}): Request failed: [{(int)response.StatusCode}] {response.StatusDescription}");
+                    return null;
+                }
+
+                return ParseActiveSpotSymbols(JsonConvert.DeserializeObject<ExchangeInfo>(response.Content));
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, $"BinancePairMatcher.GetActiveSpotSymbols({spotRestApiUrl}): Error fetching spot exchangeInfo");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Gets active trading perpetual symbols from Binance UM Futures <c>/fapi/v1/exchangeInfo</c>.
+        /// </summary>
+        private static HashSet<string> GetActiveFuturesSymbols(string futuresRestApiUrl)
+        {
+            try
+            {
+                var client = new RestClient(futuresRestApiUrl);
+                var request = new RestRequest("/fapi/v1/exchangeInfo", Method.GET);
+                var response = client.Execute(request);
+
+                if (response.StatusCode != HttpStatusCode.OK || string.IsNullOrEmpty(response.Content))
+                {
+                    Log.Error($"BinancePairMatcher.GetActiveFuturesSymbols({futuresRestApiUrl}): Request failed: [{(int)response.StatusCode}] {response.StatusDescription}");
+                    return null;
+                }
+
+                return ParseActiveFuturesSymbols(JsonConvert.DeserializeObject<ExchangeInfo>(response.Content));
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, $"BinancePairMatcher.GetActiveFuturesSymbols({futuresRestApiUrl}): Error fetching futures exchangeInfo");
+                return null;
+            }
+        }
+
         /// <summary>
         /// Gets 24hr ticker statistics from Binance Spot API
         /// </summary>
         /// <returns>Array of PriceChangeStatistics or null on failure</returns>
-        private static PriceChangeStatistics[] GetSpotTickers()
+        private static PriceChangeStatistics[] GetSpotTickers(string spotRestApiUrl)
         {
             try
             {
-                var client = new RestClient(SpotRestApiUrl);
+                var client = new RestClient(spotRestApiUrl);
                 var request = new RestRequest("/api/v3/ticker/24hr", Method.GET);
                 var response = client.Execute(request);
 
                 if (response.StatusCode != HttpStatusCode.OK)
                 {
-                    Log.Error($"BinancePairMatcher.GetSpotTickers(): Request failed: [{(int)response.StatusCode}] {response.StatusDescription}");
+                    Log.Error($"BinancePairMatcher.GetSpotTickers({spotRestApiUrl}): Request failed: [{(int)response.StatusCode}] {response.StatusDescription}");
                     return null;
                 }
 
@@ -311,7 +489,7 @@ namespace QuantConnect.Brokerages.Binance
             }
             catch (Exception ex)
             {
-                Log.Error(ex, "BinancePairMatcher.GetSpotTickers(): Error fetching spot tickers");
+                Log.Error(ex, $"BinancePairMatcher.GetSpotTickers({spotRestApiUrl}): Error fetching spot tickers");
                 return null;
             }
         }
@@ -320,17 +498,17 @@ namespace QuantConnect.Brokerages.Binance
         /// Gets 24hr ticker statistics from Binance Futures API
         /// </summary>
         /// <returns>Array of PriceChangeStatistics or null on failure</returns>
-        private static PriceChangeStatistics[] GetFuturesTickers()
+        private static PriceChangeStatistics[] GetFuturesTickers(string futuresRestApiUrl)
         {
             try
             {
-                var client = new RestClient(FuturesRestApiUrl);
+                var client = new RestClient(futuresRestApiUrl);
                 var request = new RestRequest("/fapi/v1/ticker/24hr", Method.GET);
                 var response = client.Execute(request);
 
                 if (response.StatusCode != HttpStatusCode.OK)
                 {
-                    Log.Error($"BinancePairMatcher.GetFuturesTickers(): Request failed: [{(int)response.StatusCode}] {response.StatusDescription}");
+                    Log.Error($"BinancePairMatcher.GetFuturesTickers({futuresRestApiUrl}): Request failed: [{(int)response.StatusCode}] {response.StatusDescription}");
                     return null;
                 }
 
@@ -338,7 +516,7 @@ namespace QuantConnect.Brokerages.Binance
             }
             catch (Exception ex)
             {
-                Log.Error(ex, "BinancePairMatcher.GetFuturesTickers(): Error fetching futures tickers");
+                Log.Error(ex, $"BinancePairMatcher.GetFuturesTickers({futuresRestApiUrl}): Error fetching futures tickers");
                 return null;
             }
         }

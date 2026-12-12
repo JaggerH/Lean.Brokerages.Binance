@@ -181,7 +181,7 @@ namespace QuantConnect.Brokerages.Binance
         /// every call and every intent would permanently land QueryFailed.
         /// </summary>
         internal static string BuildOrderQueryString(string brokerageSymbol, string clientOrderId, long nonce) =>
-            $"symbol={brokerageSymbol}&origClientOrderId={Uri.EscapeDataString(clientOrderId)}&timestamp={nonce}";
+            $"symbol={Uri.EscapeDataString(brokerageSymbol)}&origClientOrderId={Uri.EscapeDataString(clientOrderId)}&timestamp={nonce}";
 
         /// <summary>
         /// The actual httpStatus/content -&gt; outcome decision. Pulled out of

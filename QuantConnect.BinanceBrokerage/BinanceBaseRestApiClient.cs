@@ -660,7 +660,7 @@ namespace QuantConnect.Brokerages.Binance
             var startMs = (long)Time.DateTimeToUnixTimeStamp(request.StartTimeUtc) * 1000;
             var endMs = (long)Time.DateTimeToUnixTimeStamp(request.EndTimeUtc) * 1000;
 
-            var endpoint = $"{GetBaseDataEndpoint(request.Symbol.SecurityType)}/klines?symbol={symbol}&interval={resolution}&limit=1000";
+            var endpoint = $"{GetBaseDataEndpoint(request.Symbol.SecurityType)}/klines?symbol={Uri.EscapeDataString(symbol)}&interval={resolution}&limit=1000";
             if (_restClient?.BaseUrl?.Host.Equals("testnet.binance.vision") == true)
             {
                 // we always use the global endpoint for history requests, as not binance testnet available
@@ -804,18 +804,43 @@ namespace QuantConnect.Brokerages.Binance
             return trades.OrderBy(t => t.Time).ThenBy(t => t.Id).ToList();
         }
 
+        /// <summary>
+        /// Builds the unsigned, RFC 3986 percent-encoded query string for signed account-trade requests
+        /// (<c>myTrades</c> / <c>userTrades</c>). Percent-encoding <paramref name="brokerageSymbol"/> BEFORE
+        /// computing the HMAC-SHA256 signature guarantees that the signed payload is byte-for-byte identical
+        /// to the HTTP wire query string RestSharp transmits (critical for non-ASCII symbols such as
+        /// <c>币安人生USDT</c>, which otherwise trigger Binance <c>-1022 Signature for this request is not valid</c>).
+        /// </summary>
+        internal static string BuildAccountTradesQueryString(string brokerageSymbol, long startMs, long endMs, int limit, long nonce)
+        {
+            // symbol is OMITTED entirely when there is none - sending "symbol=" empty would be a
+            // malformed value rather than an absent parameter, and futures validates values.
+            var symbolParameter = string.IsNullOrEmpty(brokerageSymbol)
+                ? string.Empty
+                : $"symbol={Uri.EscapeDataString(brokerageSymbol)}&";
+            return $"{symbolParameter}startTime={startMs}&endTime={endMs}&limit={limit}&timestamp={nonce}";
+        }
+
+        /// <summary>
+        /// Builds an RFC 3986 percent-encoded form/query string from request parameters so that
+        /// signed POST/DELETE bodies and their HMAC-SHA256 inputs match byte-for-byte even when
+        /// parameter values contain non-ASCII or reserved characters.
+        /// </summary>
+        internal static string ToEncodedQueryString(IDictionary<string, object> pairs)
+        {
+            return string.Join("&", pairs.Select(pair =>
+                $"{Uri.EscapeDataString(pair.Key)}={Uri.EscapeDataString(Convert.ToString(pair.Value, CultureInfo.InvariantCulture) ?? string.Empty)}"));
+        }
+
         private Messages.AccountTrade[] GetAccountTradesPage(string endpoint, string brokerageSymbol, long startMs, long endMs)
         {
             // Signed GET: Binance requires every parameter in the query string AND the signature
-            // computed over that exact string, so the query is assembled here rather than handed to
-            // ExecuteRestRequestWithSignature - that helper signs only "timestamp=..." and would
-            // leave these parameters out of the signed payload.
-            // symbol is OMITTED entirely when there is none - sending "symbol=" empty would be a
-            // malformed value rather than an absent parameter, and futures validates values.
-            var symbolParameter = string.IsNullOrEmpty(brokerageSymbol) ? string.Empty : $"symbol={brokerageSymbol}&";
-            var query = $"{symbolParameter}startTime={startMs}&endTime={endMs}" +
-                $"&limit={AccountTradesPageSize}&timestamp={GetNonce()}";
-            var request = new RestRequest($"{ApiPrefix}/{endpoint}?{query}&signature={AuthenticationToken(query)}", Method.GET);
+            // computed over that exact percent-encoded string, so the query is assembled here rather
+            // than handed to ExecuteRestRequestWithSignature - that helper signs only "timestamp=..."
+            // and would leave these parameters out of the signed payload.
+            var query = BuildAccountTradesQueryString(brokerageSymbol, startMs, endMs, AccountTradesPageSize, GetNonce());
+            var signature = AuthenticationToken(query);
+            var request = new RestRequest($"{ApiPrefix}/{endpoint}?{query}&signature={signature}", Method.GET);
             request.AddHeader(KeyHeader, ApiKey);
 
             var response = ExecuteRestRequest(request);
@@ -944,7 +969,7 @@ namespace QuantConnect.Brokerages.Binance
         /// </remarks>
         public virtual PriceTicker GetTicker(string brokerageSymbol, SecurityType? securityType = null)
         {
-            var request = new RestRequest($"{GetBaseDataEndpoint(securityType)}/ticker/price?symbol={brokerageSymbol}", Method.GET);
+            var request = new RestRequest($"{GetBaseDataEndpoint(securityType)}/ticker/price?symbol={Uri.EscapeDataString(brokerageSymbol)}", Method.GET);
 
             var response = ExecuteRestRequest(request);
             if (response.StatusCode != HttpStatusCode.OK)
@@ -1062,9 +1087,11 @@ namespace QuantConnect.Brokerages.Binance
                         body.Remove("signature");
 
                         body["timestamp"] = GetNonce();
-                        body["signature"] = AuthenticationToken(body.ToQueryString());
+                        var unsignedPayload = ToEncodedQueryString(body);
+                        var signature = AuthenticationToken(unsignedPayload);
+                        body["signature"] = signature;
 
-                        request.AddOrUpdateParameter("application/x-www-form-urlencoded", Encoding.UTF8.GetBytes(body.ToQueryString()), ParameterType.RequestBody);
+                        request.AddOrUpdateParameter("application/x-www-form-urlencoded", Encoding.UTF8.GetBytes($"{unsignedPayload}&signature={signature}"), ParameterType.RequestBody);
                     }
                     else
                     {
@@ -1106,7 +1133,7 @@ namespace QuantConnect.Brokerages.Binance
         /// Timestamp in milliseconds
         /// </summary>
         /// <returns></returns>
-        protected long GetNonce()
+        protected virtual long GetNonce()
         {
             return BinanceExtensions.GetNonce();
         }
