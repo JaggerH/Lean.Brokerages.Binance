@@ -42,6 +42,12 @@ namespace QuantConnect.Brokerages.Binance
         /// </value>
         protected override string TradeChannelName => TradeChannels.FutureTradeChannelName;
 
+        /// <summary>
+        /// Binance Coin-M Futures allows up to 200 streams per WebSocket connection; each symbol subscribes
+        /// 3 streams (aggTrade + bookTicker + depth20@100ms), giving floor(200 / 3) = 66 symbols per connection.
+        /// </summary>
+        protected override int MaximumSymbolsPerConnection => 66;
+
         public BinanceCoinFuturesBrokerage() : base(Market.Binance)
         {
         }

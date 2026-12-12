@@ -83,35 +83,35 @@ namespace QuantConnect.Brokerages.Binance.Messages
         { }
     }
 
-    /// <summary>Subscribes the bookTicker channel.</summary>
+    /// <summary>Subscribes the bookTicker and depth20@100ms channels.</summary>
     public sealed class QuoteChannelSubscribeRequest : BaseSubscribeChannelRequest
     {
         public QuoteChannelSubscribeRequest(long id, string brokerageSymbol)
-            : base(id, [Stream(brokerageSymbol, "bookTicker")])
+            : base(id, [Stream(brokerageSymbol, "bookTicker"), Stream(brokerageSymbol, "depth20@100ms")])
         { }
     }
 
-    /// <summary>Unsubscribes the bookTicker channel.</summary>
+    /// <summary>Unsubscribes the bookTicker and depth20@100ms channels.</summary>
     public sealed class QuoteChannelUnsubscribeRequest : BaseUnsubscribeChannelRequest
     {
         public QuoteChannelUnsubscribeRequest(long id, string brokerageSymbol)
-            : base(id, [Stream(brokerageSymbol, "bookTicker")])
+            : base(id, [Stream(brokerageSymbol, "bookTicker"), Stream(brokerageSymbol, "depth20@100ms")])
         { }
     }
 
-    /// <summary>Subscribes both the trade and bookTicker channels (spot default).</summary>
+    /// <summary>Subscribes the trade, bookTicker, and depth20@100ms channels (spot default).</summary>
     public sealed class TradeAndQuoteChannelSubscribeRequest : BaseSubscribeChannelRequest
     {
         public TradeAndQuoteChannelSubscribeRequest(long id, string brokerageSymbol, string tradeChannelName)
-            : base(id, [Stream(brokerageSymbol, tradeChannelName), Stream(brokerageSymbol, "bookTicker")])
+            : base(id, [Stream(brokerageSymbol, tradeChannelName), Stream(brokerageSymbol, "bookTicker"), Stream(brokerageSymbol, "depth20@100ms")])
         { }
     }
 
-    /// <summary>Unsubscribes both the trade and bookTicker channels (spot default).</summary>
+    /// <summary>Unsubscribes the trade, bookTicker, and depth20@100ms channels (spot default).</summary>
     public sealed class TradeAndQuoteChannelUnsubscribeRequest : BaseUnsubscribeChannelRequest
     {
         public TradeAndQuoteChannelUnsubscribeRequest(long id, string brokerageSymbol, string tradeChannelName)
-            : base(id, [Stream(brokerageSymbol, tradeChannelName), Stream(brokerageSymbol, "bookTicker")])
+            : base(id, [Stream(brokerageSymbol, tradeChannelName), Stream(brokerageSymbol, "bookTicker"), Stream(brokerageSymbol, "depth20@100ms")])
         { }
     }
 }

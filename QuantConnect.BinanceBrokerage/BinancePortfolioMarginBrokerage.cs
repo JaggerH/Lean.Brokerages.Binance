@@ -253,24 +253,26 @@ namespace QuantConnect.Brokerages.Binance
             int maximumSymbolsPerConnection, Func<SecurityType, Action<WebSocketMessage>> onDataMessageFor)
         {
             // dataWsUrl here is the PM user stream, useless for market data; the two public hosts
-            // come from the factory. Spot: one combined trade+bookTicker channel per symbol.
-            // Futures: aggTrade and bookTicker are separate channels on the same host.
+            // come from the factory. Spot: combined /stream carrying trade + bookTicker + depth20@100ms
+            // (3 streams/symbol, <=341 symbols/connection for Binance Spot's 1024-stream cap).
+            // Futures: aggTrade (1 stream/symbol, <=200) and bookTicker + depth20@100ms (2 streams/symbol, <=100)
+            // on the UM futures WS host (200-stream cap).
             var spot = new BrokerageMultiWebSocketSubscriptionManager(
-                _spotWsUrl, maximumSymbolsPerConnection, maximumWebSocketConnections, symbolWeights,
+                NormalizeSpotMarketDataWsUrl(_spotWsUrl), maximumSymbolsPerConnection, maximumWebSocketConnections, symbolWeights,
                 () => new BinanceWebSocketWrapper(null),
                 (ws, s) => Send(ws, s, (bs, id) => new TradeAndQuoteChannelSubscribeRequest(id, bs, TradeChannels.SpotTradeChannelName)),
                 (ws, s) => Send(ws, s, (bs, id) => new TradeAndQuoteChannelUnsubscribeRequest(id, bs, TradeChannels.SpotTradeChannelName)),
                 onDataMessageFor(SecurityType.Crypto), new TimeSpan(23, 45, 0));
 
             var futuresTrade = new BrokerageMultiWebSocketSubscriptionManager(
-                _futuresWsUrl, maximumSymbolsPerConnection, maximumWebSocketConnections, symbolWeights,
+                _futuresWsUrl, Math.Min(maximumSymbolsPerConnection, 200), maximumWebSocketConnections, symbolWeights,
                 () => new BinanceWebSocketWrapper(null),
                 (ws, s) => Send(ws, s, (bs, id) => new TradeChannelSubscribeRequest(id, bs, TradeChannels.FutureTradeChannelName)),
                 (ws, s) => Send(ws, s, (bs, id) => new TradeChannelUnsubscribeRequest(id, bs, TradeChannels.FutureTradeChannelName)),
                 onDataMessageFor(SecurityType.CryptoFuture), new TimeSpan(23, 45, 0));
 
             var futuresQuote = new BrokerageMultiWebSocketSubscriptionManager(
-                _futuresWsUrl, maximumSymbolsPerConnection, maximumWebSocketConnections, symbolWeights,
+                _futuresWsUrl, Math.Min(maximumSymbolsPerConnection, 100), maximumWebSocketConnections, symbolWeights,
                 () => new BinanceWebSocketWrapper(null),
                 (ws, s) => Send(ws, s, (bs, id) => new QuoteChannelSubscribeRequest(id, bs)),
                 (ws, s) => Send(ws, s, (bs, id) => new QuoteChannelUnsubscribeRequest(id, bs)),

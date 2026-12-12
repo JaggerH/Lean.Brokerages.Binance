@@ -24,6 +24,8 @@ using QuantConnect.Securities;
 using QuantConnect.Securities.UnifiedMargin;
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Globalization;
 using Newtonsoft.Json.Linq;
 using QuantConnect.Data;
 using System.Linq;
@@ -321,7 +323,7 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         protected virtual bool ShouldHandleExecution(Execution execution) => true;
 
-        private void OnDataMessage(WebSocketMessage webSocketMessage, SecurityType securityType)
+        internal void OnDataMessage(WebSocketMessage webSocketMessage, SecurityType securityType)
         {
             var e = (WebSocketClientWrapper.TextMessage)webSocketMessage.Data;
 
@@ -337,7 +339,13 @@ namespace QuantConnect.Brokerages.Binance
                     return;
                 }
 
+                string streamName = null;
                 var objData = obj;
+                if (obj["stream"] != null && obj["data"] is JObject wrappedData)
+                {
+                    streamName = obj["stream"].Value<string>();
+                    objData = wrappedData;
+                }
 
                 var objEventType = objData["e"];
                 if (objEventType != null)
@@ -348,20 +356,20 @@ namespace QuantConnect.Brokerages.Binance
                     {
                         case "trade":
                         case "aggTrade":
-                            var trade = objData.ToObject<Trade>();
-                            // futures feed send upper and lower case T confusing json
-                            trade.Time = objData["T"].ToObject<long>();
-                            EmitTradeTick(
-                                _symbolMapper.GetLeanSymbol(trade.Symbol, securityType, MarketName),
-                                Time.UnixMillisecondTimeStampToDateTime(trade.Time),
-                                trade.Price,
-                                trade.Quantity);
+                            HandleTradeTick(objData, securityType);
                             break;
                         case "bookTicker":
-                            // futures stream the event type but spot doesn't, that's why we have the next 'else if'
+                            // futures stream the event type but spot doesn't, that's why we have the 'else if' below
                             HandleQuoteTick(objData, securityType);
                             break;
+                        case "depthUpdate":
+                            HandleOrderbookUpdate(objData, streamName, securityType, isFuturesDepthUpdate: true);
+                            break;
                     }
+                }
+                else if (objData["bids"] != null && objData["asks"] != null)
+                {
+                    HandleOrderbookUpdate(objData, streamName, securityType, isFuturesDepthUpdate: false);
                 }
                 else if (objData["u"] != null)
                 {
@@ -375,19 +383,213 @@ namespace QuantConnect.Brokerages.Binance
             }
         }
 
+        private void HandleTradeTick(JObject objData, SecurityType securityType)
+        {
+            var trade = objData.ToObject<Trade>();
+            if (trade == null || string.IsNullOrWhiteSpace(trade.Symbol))
+            {
+                return;
+            }
+
+            var symbol = TryGetLeanSymbol(trade.Symbol, securityType);
+            if (symbol == null)
+            {
+                return;
+            }
+
+            // Trade feeds include both lower-case "t" (trade id) and upper-case "T" (trade time),
+            // which confuses case-insensitive JSON deserialization into Trade.Time.
+            var tradeTimeMs = TryReadLong(objData["T"]) ?? TryReadLong(objData["E"]);
+            var time = tradeTimeMs.HasValue && tradeTimeMs.Value > 0
+                ? Time.UnixMillisecondTimeStampToDateTime(tradeTimeMs.Value)
+                : DateTime.UtcNow;
+
+            var tradeId = TryReadLong(objData["t"]) ?? TryReadLong(objData["a"]) ?? 0;
+
+            BrokerageDataService.Instance.RecordMarketDataMessage(symbol, movedTheBook: false, sequenceId: tradeId);
+            EmitTradeTick(symbol, time, trade.Price, trade.Quantity);
+        }
+
         private void HandleQuoteTick(JObject objData, SecurityType securityType)
         {
             var quote = objData.ToObject<BestBidAskQuote>();
+            if (quote == null || string.IsNullOrWhiteSpace(quote.Symbol))
+            {
+                return;
+            }
+
+            var symbol = TryGetLeanSymbol(quote.Symbol, securityType);
+            if (symbol == null)
+            {
+                return;
+            }
+
+            BrokerageDataService.Instance.RecordMarketDataMessage(symbol, movedTheBook: true, sequenceId: quote.OrderBookUpdateId);
             EmitQuoteTick(
-                _symbolMapper.GetLeanSymbol(quote.Symbol, securityType, MarketName),
+                symbol,
                 quote.BestBidPrice,
                 quote.BestBidSize,
                 quote.BestAskPrice,
                 quote.BestAskSize);
         }
 
+        private void HandleOrderbookUpdate(JObject objData, string streamName, SecurityType securityType, bool isFuturesDepthUpdate)
+        {
+            var brokerageSymbol = objData["s"]?.Value<string>();
+            if (string.IsNullOrWhiteSpace(brokerageSymbol) && !string.IsNullOrWhiteSpace(streamName))
+            {
+                var atIndex = streamName.IndexOf('@');
+                if (atIndex > 0)
+                {
+                    brokerageSymbol = streamName.Substring(0, atIndex).ToUpperInvariant();
+                }
+            }
+
+            var symbol = TryGetLeanSymbol(brokerageSymbol, securityType);
+            if (symbol == null)
+            {
+                return;
+            }
+
+            var bidsArray = (isFuturesDepthUpdate ? objData["b"] : objData["bids"]) as JArray;
+            var asksArray = (isFuturesDepthUpdate ? objData["a"] : objData["asks"]) as JArray;
+
+            var bids = ParseOrderbookLevels(bidsArray, descending: true);
+            var asks = ParseOrderbookLevels(asksArray, descending: false);
+
+            var updateId = (isFuturesDepthUpdate ? TryReadLong(objData["u"]) : TryReadLong(objData["lastUpdateId"])) ?? 0;
+            var timestampMs = TryReadLong(objData["T"]) ?? TryReadLong(objData["E"]);
+            var time = timestampMs.HasValue && timestampMs.Value > 0
+                ? Time.UnixMillisecondTimeStampToDateTime(timestampMs.Value)
+                : DateTime.UtcNow;
+
+            var orderbook = new Orderbook(symbol, time)
+            {
+                Bids = bids,
+                Asks = asks,
+                Levels = Math.Max(bids.Count, asks.Count)
+            };
+            if (bids.Count > 0)
+            {
+                orderbook.BidPrice = bids[0].Price;
+                orderbook.BidSize = bids[0].Size;
+            }
+            if (asks.Count > 0)
+            {
+                orderbook.AskPrice = asks[0].Price;
+                orderbook.AskSize = asks[0].Size;
+            }
+            orderbook.Value = orderbook.GetMidPrice();
+
+            BrokerageDataService.Instance.RecordMarketDataMessage(symbol, movedTheBook: true, sequenceId: updateId);
+
+            if (_aggregator == null)
+            {
+                return;
+            }
+
+            lock (TickLocker)
+            {
+                _aggregator.Update(orderbook);
+                if (bids.Count > 0 && asks.Count > 0)
+                {
+                    var quoteTick = new Tick
+                    {
+                        Symbol = symbol,
+                        Time = time,
+                        TickType = TickType.Quote,
+                        BidPrice = bids[0].Price,
+                        BidSize = bids[0].Size,
+                        AskPrice = asks[0].Price,
+                        AskSize = asks[0].Size
+                    };
+                    quoteTick.SetValue();
+                    _aggregator.Update(quoteTick);
+                }
+            }
+        }
+
+        private static List<OrderbookLevel> ParseOrderbookLevels(JArray levelsArray, bool descending)
+        {
+            var levels = new List<OrderbookLevel>();
+            if (levelsArray == null)
+            {
+                return levels;
+            }
+
+            foreach (var entry in levelsArray)
+            {
+                if (entry is not JArray pair || pair.Count < 2)
+                {
+                    continue;
+                }
+
+                if (!TryReadDecimal(pair[0], out var price) || !TryReadDecimal(pair[1], out var size))
+                {
+                    continue;
+                }
+
+                if (price > 0m && size > 0m)
+                {
+                    levels.Add(new OrderbookLevel(price, size));
+                }
+            }
+
+            levels.Sort(descending
+                ? static (a, b) => b.Price.CompareTo(a.Price)
+                : static (a, b) => a.Price.CompareTo(b.Price));
+
+            return levels;
+        }
+
+        private static bool TryReadDecimal(JToken token, out decimal value)
+        {
+            value = 0m;
+            if (token == null || token.Type == JTokenType.Null)
+            {
+                return false;
+            }
+
+            if (token.Type == JTokenType.Float || token.Type == JTokenType.Integer)
+            {
+                try
+                {
+                    value = token.Value<decimal>();
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            return decimal.TryParse(token.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+        }
+
+        private static long? TryReadLong(JToken token)
+        {
+            if (token == null || token.Type == JTokenType.Null)
+            {
+                return null;
+            }
+
+            if (token.Type == JTokenType.Integer)
+            {
+                return token.Value<long>();
+            }
+
+            return long.TryParse(token.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+                ? parsed
+                : null;
+        }
+
         private void EmitQuoteTick(Symbol symbol, decimal bidPrice, decimal bidSize, decimal askPrice, decimal askSize)
         {
+            if (_aggregator == null)
+            {
+                return;
+            }
+
             var tick = new Tick
             {
                 AskPrice = askPrice,
@@ -408,6 +610,11 @@ namespace QuantConnect.Brokerages.Binance
 
         private void EmitTradeTick(Symbol symbol, DateTime time, decimal price, decimal quantity)
         {
+            if (_aggregator == null)
+            {
+                return;
+            }
+
             var tick = new Tick
             {
                 Symbol = symbol,
@@ -807,7 +1014,7 @@ namespace QuantConnect.Brokerages.Binance
             }
             try
             {
-                return _symbolMapper.GetLeanSymbol(brokerageSymbol, securityType, MarketName);
+                return GetSymbolMapper().GetLeanSymbol(brokerageSymbol, securityType, MarketName ?? Market.Binance);
             }
             catch (Exception e)
             {

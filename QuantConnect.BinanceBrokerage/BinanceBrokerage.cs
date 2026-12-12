@@ -759,7 +759,11 @@ namespace QuantConnect.Brokerages.Binance
         private bool _unsupportedTickTypeHistoryLogged;
         private bool _invalidTimeRangeHistoryLogged;
 
-        private const int MaximumSymbolsPerConnection = 512;
+        /// <summary>
+        /// Binance Spot allows up to 1024 streams per WebSocket connection; each symbol subscribes 3 streams
+        /// (trade + bookTicker + depth20@100ms), giving floor(1024 / 3) = 341 symbols per connection.
+        /// </summary>
+        protected virtual int MaximumSymbolsPerConnection => 341;
 
         /// <summary>
         /// Identifies how the user data WebSocket stream is authenticated and maintained.
@@ -1823,6 +1827,46 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// Normalizes a Binance Spot market-data WebSocket URL from raw stream (<c>/ws</c>) to combined
+        /// stream (<c>/stream</c>) so Spot partial depth payloads carry their <c>"stream"</c> wrapper
+        /// (Spot <c>@depth20@100ms</c> omits <c>"s"</c> in the raw payload).
+        /// Leaves <c>/stream</c>, non-root paths (<c>/pm/ws</c>, <c>/private/ws</c>, <c>/public/ws</c>,
+        /// <c>/market/ws</c>), and futures hosts (<c>fstream.*</c>, <c>dstream.*</c>) unchanged.
+        /// </summary>
+        internal static string NormalizeSpotMarketDataWsUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                return url;
+            }
+
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            {
+                return url;
+            }
+
+            if (uri.Host.StartsWith("fstream.", StringComparison.OrdinalIgnoreCase) ||
+                uri.Host.StartsWith("dstream.", StringComparison.OrdinalIgnoreCase))
+            {
+                return url;
+            }
+
+            var path = uri.AbsolutePath.TrimEnd('/');
+            if (!string.Equals(path, "/ws", StringComparison.OrdinalIgnoreCase))
+            {
+                return url;
+            }
+
+            var trimmed = url.TrimEnd('/');
+            if (trimmed.EndsWith("/ws", StringComparison.OrdinalIgnoreCase))
+            {
+                return trimmed.Substring(0, trimmed.Length - 3) + "/stream";
+            }
+
+            return url;
+        }
+
+        /// <summary>
         /// Creates the subscription manager used for market data WebSocket connections.
         /// Override in derived brokerages to supply a specialised manager. The hook receives
         /// every collaborator the manager may need so the base class can keep its members private.
@@ -1834,8 +1878,12 @@ namespace QuantConnect.Brokerages.Binance
             int maximumSymbolsPerConnection,
             Func<SecurityType, Action<WebSocketMessage>> onDataMessageFor)
         {
+            var wsUrl = GetSupportedSecurityType() == SecurityType.Crypto
+                ? NormalizeSpotMarketDataWsUrl(dataWsUrl)
+                : dataWsUrl;
+
             var manager = new BrokerageMultiWebSocketSubscriptionManager(
-                dataWsUrl,
+                wsUrl,
                 maximumSymbolsPerConnection,
                 maximumWebSocketConnections,
                 symbolWeights,

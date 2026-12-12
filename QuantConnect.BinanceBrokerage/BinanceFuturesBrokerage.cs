@@ -198,14 +198,16 @@ namespace QuantConnect.Brokerages.Binance
             Func<SecurityType, Action<WebSocketMessage>> onDataMessageFor)
         {
             // dataWsUrl is the private user-data stream; derive sibling
-            // market (aggTrade) and public (bookTicker) stream URLs.
+            // market (aggTrade) and public (bookTicker + depth20@100ms) stream URLs.
+            // Binance USD-M Futures allows up to 200 streams per connection:
+            // tradeManager subscribes 1 stream/symbol (<=200), quoteManager subscribes 2 streams/symbol (<=100).
             var tradeUrl = dataWsUrl.Replace("/private/", "/market/");
             var quoteUrl = dataWsUrl.Replace("/private/", "/public/");
             var onDataMessage = onDataMessageFor(SecurityType.CryptoFuture);
 
             var tradeManager = new BrokerageMultiWebSocketSubscriptionManager(
                 tradeUrl,
-                maximumSymbolsPerConnection,
+                Math.Min(maximumSymbolsPerConnection, 200),
                 maximumWebSocketConnections,
                 symbolWeights,
                 () => new BinanceWebSocketWrapper(null),
@@ -216,7 +218,7 @@ namespace QuantConnect.Brokerages.Binance
 
             var quoteManager = new BrokerageMultiWebSocketSubscriptionManager(
                 quoteUrl,
-                maximumSymbolsPerConnection,
+                Math.Min(maximumSymbolsPerConnection, 100),
                 maximumWebSocketConnections,
                 symbolWeights,
                 () => new BinanceWebSocketWrapper(null),

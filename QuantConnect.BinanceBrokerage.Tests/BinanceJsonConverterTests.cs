@@ -1106,22 +1106,22 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
                 yield return new TestCaseData(
                     new QuoteChannelSubscribeRequest(3, "ETHUSDT"),
-                    @"{""method"":""SUBSCRIBE"",""params"":[""ethusdt@bookTicker""],""id"":3}"
+                    @"{""method"":""SUBSCRIBE"",""params"":[""ethusdt@bookTicker"",""ethusdt@depth20@100ms""],""id"":3}"
                 ).SetArgDisplayNames("Quote.Subscribe");
 
                 yield return new TestCaseData(
                     new QuoteChannelUnsubscribeRequest(4, "ETHUSDT"),
-                    @"{""method"":""UNSUBSCRIBE"",""params"":[""ethusdt@bookTicker""],""id"":4}"
+                    @"{""method"":""UNSUBSCRIBE"",""params"":[""ethusdt@bookTicker"",""ethusdt@depth20@100ms""],""id"":4}"
                 ).SetArgDisplayNames("Quote.Unsubscribe");
 
                 yield return new TestCaseData(
                     new TradeAndQuoteChannelSubscribeRequest(5, "BNBUSDT", "aggTrade"),
-                    @"{""method"":""SUBSCRIBE"",""params"":[""bnbusdt@aggTrade"",""bnbusdt@bookTicker""],""id"":5}"
+                    @"{""method"":""SUBSCRIBE"",""params"":[""bnbusdt@aggTrade"",""bnbusdt@bookTicker"",""bnbusdt@depth20@100ms""],""id"":5}"
                 ).SetArgDisplayNames("TradeAndQuote.Subscribe");
 
                 yield return new TestCaseData(
                     new TradeAndQuoteChannelUnsubscribeRequest(6, "BNBUSDT", "aggTrade"),
-                    @"{""method"":""UNSUBSCRIBE"",""params"":[""bnbusdt@aggTrade"",""bnbusdt@bookTicker""],""id"":6}"
+                    @"{""method"":""UNSUBSCRIBE"",""params"":[""bnbusdt@aggTrade"",""bnbusdt@bookTicker"",""bnbusdt@depth20@100ms""],""id"":6}"
                 ).SetArgDisplayNames("TradeAndQuote.Unsubscribe");
             }
         }
