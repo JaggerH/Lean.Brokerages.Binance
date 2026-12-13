@@ -84,13 +84,11 @@ namespace QuantConnect.Brokerages.Binance
         public virtual MaxBorrowable GetMaxBorrowable(string asset)
         {
             // Signed GET: Binance requires the parameters in the query string AND the signature
-            // computed over that exact string, so the query is assembled here rather than handed to
-            // ExecuteRestRequestWithSignature, which signs only "timestamp=...".
-            var query = $"asset={Uri.EscapeDataString(asset)}&timestamp={GetNonce()}";
-            var request = new RestRequest($"{ApiPrefix}/maxBorrowable?{query}&signature={AuthenticationToken(query)}", Method.GET);
-            request.AddHeader(KeyHeader, ApiKey);
-
-            var response = ExecuteRestRequest(request);
+            // computed over that exact string. Signing inside ExecuteSignedGetRequest ensures
+            // GetNonce() runs AFTER rate-limiter acquisition (and refreshes on HTTP 429 retries).
+            var response = ExecuteSignedGetRequest(
+                $"{ApiPrefix}/maxBorrowable",
+                nonce => BuildMaxBorrowableQueryString(asset, nonce, RecvWindowMs));
             if (response.StatusCode != HttpStatusCode.OK)
             {
                 throw new Exception($"BinanceCrossMarginRestApiClient.GetMaxBorrowable({asset}): request failed: " +
@@ -100,6 +98,12 @@ namespace QuantConnect.Brokerages.Binance
 
             return JsonConvert.DeserializeObject<MaxBorrowable>(response.Content);
         }
+
+        internal static string BuildMaxBorrowableQueryString(
+            string asset,
+            long nonce,
+            long recvWindow = DefaultRecvWindowMs) =>
+            $"asset={Uri.EscapeDataString(asset)}&recvWindow={recvWindow.ToStringInvariant()}&timestamp={nonce.ToStringInvariant()}";
 
         protected override IDictionary<string, object> CreateOrderBody(Order order)
         {

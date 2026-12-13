@@ -67,7 +67,7 @@ namespace QuantConnect.Tests.Brokerages.Binance
 
             var startMs = (long)Time.DateTimeToUnixTimeStampMilliseconds(startUtc);
             var endMs = (long)Time.DateTimeToUnixTimeStampMilliseconds(endUtc);
-            var expectedPayload = $"symbol={expectedEncodedSymbol}&startTime={startMs}&endTime={endMs}&limit=1000&timestamp={FixedNonce}";
+            var expectedPayload = $"symbol={expectedEncodedSymbol}&startTime={startMs}&endTime={endMs}&limit=1000&recvWindow=10000&timestamp={FixedNonce}";
 
             // Exact byte-for-byte match: no double-encoding (%25) and no raw unescaped UTF-8 mismatch
             Assert.AreEqual(expectedPayload, wirePayload);
@@ -98,6 +98,7 @@ namespace QuantConnect.Tests.Brokerages.Binance
             var transmittedSignature = wireQuery.Substring(sigIndex + sigMarker.Length);
 
             StringAssert.DoesNotContain("symbol=", wirePayload);
+            StringAssert.Contains("recvWindow=10000", wirePayload);
             Assert.AreEqual(BinanceExtensions.GetAuthenticationToken(ApiSecret, wirePayload), transmittedSignature);
         }
 
@@ -105,7 +106,7 @@ namespace QuantConnect.Tests.Brokerages.Binance
         public void BuildOrderQueryString_NonAsciiSymbol_EscapesSymbolForConsistentSigning()
         {
             var query = BinanceBaseRestApiClient.BuildOrderQueryString("币安人生USDT", "ln-1-abc", FixedNonce);
-            Assert.AreEqual($"symbol=%E5%B8%81%E5%AE%89%E4%BA%BA%E7%94%9FUSDT&origClientOrderId=ln-1-abc&timestamp={FixedNonce}", query);
+            Assert.AreEqual($"symbol=%E5%B8%81%E5%AE%89%E4%BA%BA%E7%94%9FUSDT&origClientOrderId=ln-1-abc&recvWindow=10000&timestamp={FixedNonce}", query);
 
             var signature = BinanceExtensions.GetAuthenticationToken(ApiSecret, query);
             var request = new RestRequest($"/api/v3/order?{query}&signature={signature}", Method.GET);
@@ -146,7 +147,7 @@ namespace QuantConnect.Tests.Brokerages.Binance
 
             protected override long GetNonce() => _nonce;
 
-            protected override IRestResponse ExecuteRestRequest(IRestRequest request)
+            protected override IRestResponse ExecuteRestClientRequest(IRestRequest request)
             {
                 CapturedRequests.Add(request);
                 return new RestSharp.RestResponse
@@ -171,7 +172,7 @@ namespace QuantConnect.Tests.Brokerages.Binance
 
             protected override long GetNonce() => _nonce;
 
-            protected override IRestResponse ExecuteRestRequest(IRestRequest request)
+            protected override IRestResponse ExecuteRestClientRequest(IRestRequest request)
             {
                 CapturedRequests.Add(request);
                 return new RestSharp.RestResponse

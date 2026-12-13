@@ -144,11 +144,7 @@ namespace QuantConnect.Brokerages.Binance
                 body["positionSide"] = "BOTH";
                 // UM has no LIMIT_MAKER type; post-only there is a LIMIT with timeInForce GTX
                 // (good till crossing). The spot body keeps LIMIT_MAKER.
-                if (Equals(body["type"], "LIMIT_MAKER"))
-                {
-                    body["type"] = "LIMIT";
-                    body["timeInForce"] = "GTX";
-                }
+                ApplyFuturesPostOnly(body);
             }
             else
             {

@@ -159,13 +159,11 @@ namespace QuantConnect.Brokerages.Binance
                 return ClientOrderIdQueryResult.QueryFailed("clientOrderId must not be null or empty");
             }
 
-            // Signed GET, assembled the same way as GetAccountTradesPage: Binance requires every
-            // parameter in the query string AND the signature computed over that exact string.
-            var query = BuildOrderQueryString(brokerageSymbol, clientOrderId, GetNonce());
-            var request = new RestRequest($"{ApiPrefix}/{OrderQueryEndpointFor(securityType)}?{query}&signature={AuthenticationToken(query)}", Method.GET);
-            request.AddHeader(KeyHeader, ApiKey);
-
-            var response = ExecuteRestRequest(request);
+            // Signed GET, assembled inside ExecuteSignedGetRequest so GetNonce() and HMAC signing
+            // run AFTER rate-limiter acquisition (and refresh on HTTP 429 retries).
+            var response = ExecuteSignedGetRequest(
+                $"{ApiPrefix}/{OrderQueryEndpointFor(securityType)}",
+                nonce => BuildOrderQueryString(brokerageSymbol, clientOrderId, nonce, RecvWindowMs));
             return InterpretOrderQueryResponse((int)response.StatusCode, response.Content);
         }
 
@@ -180,8 +178,12 @@ namespace QuantConnect.Brokerages.Binance
         /// test still green: Binance would reply -1102 "Mandatory parameter ... was not sent" to
         /// every call and every intent would permanently land QueryFailed.
         /// </summary>
-        internal static string BuildOrderQueryString(string brokerageSymbol, string clientOrderId, long nonce) =>
-            $"symbol={Uri.EscapeDataString(brokerageSymbol)}&origClientOrderId={Uri.EscapeDataString(clientOrderId)}&timestamp={nonce}";
+        internal static string BuildOrderQueryString(
+            string brokerageSymbol,
+            string clientOrderId,
+            long nonce,
+            long recvWindow = DefaultRecvWindowMs) =>
+            $"symbol={Uri.EscapeDataString(brokerageSymbol)}&origClientOrderId={Uri.EscapeDataString(clientOrderId)}&recvWindow={recvWindow.ToStringInvariant()}&timestamp={nonce.ToStringInvariant()}";
 
         /// <summary>
         /// The actual httpStatus/content -&gt; outcome decision. Pulled out of

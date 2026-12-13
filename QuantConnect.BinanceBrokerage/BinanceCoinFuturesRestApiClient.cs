@@ -94,7 +94,9 @@ namespace QuantConnect.Brokerages.Binance
         /// <returns>The payload</returns>
         protected override IDictionary<string, object> CreateOrderBody(Orders.Order order)
         {
-            return CreateOrderBodyCore(order);
+            var body = CreateOrderBodyCore(order);
+            ApplyFuturesPostOnly(body);
+            return body;
         }
 
         /// <summary>

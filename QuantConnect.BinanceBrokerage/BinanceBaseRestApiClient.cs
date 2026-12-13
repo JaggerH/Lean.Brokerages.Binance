@@ -147,6 +147,18 @@ namespace QuantConnect.Brokerages.Binance
         private const int AccountTradesMaxPages = 200;
 
         /// <summary>
+        /// Default receive window in milliseconds sent with signed REST requests (<c>recvWindow</c>).
+        /// </summary>
+        internal const long DefaultRecvWindowMs = 10000;
+
+        /// <summary>
+        /// Receive window in milliseconds sent with signed REST requests (<c>recvWindow</c>).
+        /// Binance defaults to 5000ms when omitted; 10000ms absorbs transient network jitter while
+        /// request signing is deferred until after rate-limiter acquisition.
+        /// </summary>
+        protected virtual long RecvWindowMs => DefaultRecvWindowMs;
+
+        /// <summary>
         /// Event that fires each time an order is filled
         /// </summary>
         public event EventHandler<BinanceOrderSubmitEventArgs> OrderSubmit;
@@ -520,6 +532,32 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// True when the order explicitly requests maker-only (post-only) execution via either
+        /// <see cref="BinanceOrderProperties.PostOnly"/> or the venue-neutral
+        /// <see cref="ArbitrageOrderProperties.PostOnly"/> marker.
+        /// </summary>
+        protected static bool IsPostOnlyOrder(Order order)
+        {
+            return (order.Properties as BinanceOrderProperties)?.PostOnly == true
+                || ArbitrageOrderClassification.IsPostOnly(order.Properties);
+        }
+
+        /// <summary>
+        /// Converts a Spot-style post-only body (<c>type=LIMIT_MAKER</c>) to Binance Futures
+        /// post-only (<c>type=LIMIT</c>, <c>timeInForce=GTX</c>). Binance UM Futures (<c>/fapi/v1/order</c>),
+        /// Coin-M Futures (<c>/dapi/v1/order</c>), and Portfolio Margin UM (<c>/papi/v1/um/order</c>) do not
+        /// accept <c>LIMIT_MAKER</c> and require <c>timeInForce=GTX</c> (Good Till Crossing) instead.
+        /// </summary>
+        protected static void ApplyFuturesPostOnly(IDictionary<string, object> body)
+        {
+            if (body.TryGetValue("type", out var type) && Equals(type, "LIMIT_MAKER"))
+            {
+                body["type"] = "LIMIT";
+                body["timeInForce"] = "GTX";
+            }
+        }
+
+        /// <summary>
         /// Create account new order body payload
         /// </summary>
         /// <param name="order">Lean order</param>
@@ -537,7 +575,7 @@ namespace QuantConnect.Brokerages.Binance
             switch (order)
             {
                 case LimitOrder limitOrder:
-                    body["type"] = (order.Properties as BinanceOrderProperties)?.PostOnly == true
+                    body["type"] = IsPostOnlyOrder(order)
                         ? "LIMIT_MAKER"
                         : "LIMIT";
                     body["price"] = limitOrder.LimitPrice.ToString(CultureInfo.InvariantCulture);
@@ -811,14 +849,20 @@ namespace QuantConnect.Brokerages.Binance
         /// to the HTTP wire query string RestSharp transmits (critical for non-ASCII symbols such as
         /// <c>币安人生USDT</c>, which otherwise trigger Binance <c>-1022 Signature for this request is not valid</c>).
         /// </summary>
-        internal static string BuildAccountTradesQueryString(string brokerageSymbol, long startMs, long endMs, int limit, long nonce)
+        internal static string BuildAccountTradesQueryString(
+            string brokerageSymbol,
+            long startMs,
+            long endMs,
+            int limit,
+            long nonce,
+            long recvWindow = DefaultRecvWindowMs)
         {
             // symbol is OMITTED entirely when there is none - sending "symbol=" empty would be a
             // malformed value rather than an absent parameter, and futures validates values.
             var symbolParameter = string.IsNullOrEmpty(brokerageSymbol)
                 ? string.Empty
                 : $"symbol={Uri.EscapeDataString(brokerageSymbol)}&";
-            return $"{symbolParameter}startTime={startMs}&endTime={endMs}&limit={limit}&timestamp={nonce}";
+            return $"{symbolParameter}startTime={startMs.ToStringInvariant()}&endTime={endMs.ToStringInvariant()}&limit={limit.ToStringInvariant()}&recvWindow={recvWindow.ToStringInvariant()}&timestamp={nonce.ToStringInvariant()}";
         }
 
         /// <summary>
@@ -835,15 +879,12 @@ namespace QuantConnect.Brokerages.Binance
         private Messages.AccountTrade[] GetAccountTradesPage(string endpoint, string brokerageSymbol, long startMs, long endMs)
         {
             // Signed GET: Binance requires every parameter in the query string AND the signature
-            // computed over that exact percent-encoded string, so the query is assembled here rather
-            // than handed to ExecuteRestRequestWithSignature - that helper signs only "timestamp=..."
-            // and would leave these parameters out of the signed payload.
-            var query = BuildAccountTradesQueryString(brokerageSymbol, startMs, endMs, AccountTradesPageSize, GetNonce());
-            var signature = AuthenticationToken(query);
-            var request = new RestRequest($"{ApiPrefix}/{endpoint}?{query}&signature={signature}", Method.GET);
-            request.AddHeader(KeyHeader, ApiKey);
-
-            var response = ExecuteRestRequest(request);
+            // computed over that exact percent-encoded string. Signing inside ExecuteSignedGetRequest
+            // guarantees GetNonce() runs AFTER rate-limiter acquisition (and refreshes on HTTP 429
+            // retries) so queued requests never fail with -1021.
+            var response = ExecuteSignedGetRequest(
+                $"{ApiPrefix}/{endpoint}",
+                nonce => BuildAccountTradesQueryString(brokerageSymbol, startMs, endMs, AccountTradesPageSize, nonce, RecvWindowMs));
             if (response.StatusCode != HttpStatusCode.OK)
             {
                 throw new Exception($"BinanceBrokerage.GetAccountTrades: request failed: [{(int)response.StatusCode}] " +
@@ -1054,6 +1095,29 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// Executes a signed GET request whose query string contains endpoint-specific parameters.
+        /// Acquires the REST rate limiter BEFORE calling <see cref="GetNonce"/> and computing the
+        /// HMAC-SHA256 signature (including on HTTP 429 retries) so queued requests never carry a
+        /// stale timestamp outside <see cref="RecvWindowMs"/>.
+        /// </summary>
+        /// <param name="endpointPath">Full endpoint path (e.g. <c>/api/v3/myTrades</c>).</param>
+        /// <param name="buildUnsignedQuery">
+        /// Builds the unsigned, RFC 3986 percent-encoded query string for a given millisecond nonce.
+        /// </param>
+        /// <returns>The response from the REST API.</returns>
+        protected IRestResponse ExecuteSignedGetRequest(string endpointPath, Func<long, string> buildUnsignedQuery)
+        {
+            return ExecuteWithRateLimitAndRetry(() =>
+            {
+                var query = buildUnsignedQuery(GetNonce());
+                var signature = AuthenticationToken(query);
+                var request = new RestRequest($"{endpointPath}?{query}&signature={signature}", Method.GET);
+                request.AddHeader(KeyHeader, ApiKey);
+                return request;
+            });
+        }
+
+        /// <summary>
         /// Executes a REST request internally with optional signature authentication.
         /// Handles rate limiting and retries failed requests due to HTTP 429 responses.
         /// </summary>
@@ -1063,20 +1127,8 @@ namespace QuantConnect.Brokerages.Binance
         /// <returns>The response from the REST API.</returns>
         private IRestResponse ExecuteRestRequestInternal(IRestRequest request, IDictionary<string, object> body, bool useSignature)
         {
-            const int maxAttempts = 10;
-            var attempts = 0;
-            IRestResponse response;
-
-            do
+            return ExecuteWithRateLimitAndRetry(() =>
             {
-                if (!_restRateLimiter.WaitToProceed(TimeSpan.Zero))
-                {
-                    Log.Trace("Brokerage.OnMessage(): " + new BrokerageMessageEvent(BrokerageMessageType.Warning, "RateLimit",
-                        "The API request has been rate limited. To avoid this message, please reduce the frequency of API calls."));
-
-                    _restRateLimiter.WaitToProceed();
-                }
-
                 if (useSignature)
                 {
                     request.AddOrUpdateHeader(KeyHeader, ApiKey);
@@ -1086,6 +1138,7 @@ namespace QuantConnect.Brokerages.Binance
                         // Remove the old 'signature' before generating a new authenticated token
                         body.Remove("signature");
 
+                        body["recvWindow"] = RecvWindowMs;
                         body["timestamp"] = GetNonce();
                         var unsignedPayload = ToEncodedQueryString(body);
                         var signature = AuthenticationToken(unsignedPayload);
@@ -1095,20 +1148,67 @@ namespace QuantConnect.Brokerages.Binance
                     }
                     else
                     {
-                        var nonce = GetNonce();
-                        var queryString = $"timestamp={nonce}";
+                        var recvWindow = RecvWindowMs.ToStringInvariant();
+                        var nonce = GetNonce().ToStringInvariant();
+                        var queryString = $"recvWindow={recvWindow}&timestamp={nonce}";
 
-                        request.AddOrUpdateParameter("timestamp", nonce.ToStringInvariant(), ParameterType.QueryString);
+                        request.AddOrUpdateParameter("recvWindow", recvWindow, ParameterType.QueryString);
+                        request.AddOrUpdateParameter("timestamp", nonce, ParameterType.QueryString);
                         request.AddOrUpdateParameter("signature", AuthenticationToken(queryString), ParameterType.QueryString);
                     }
                 }
 
-                response = _restClient.Execute(request);
+                return request;
+            });
+        }
+
+        private IRestResponse ExecuteWithRateLimitAndRetry(Func<IRestRequest> prepareRequest)
+        {
+            const int maxAttempts = 10;
+            var attempts = 0;
+            IRestResponse response;
+
+            do
+            {
+                WaitForRestRateLimit();
+                var request = prepareRequest();
+                response = ExecuteRestClientRequest(request);
 
                 // Retry on HTTP 429 (Too Many Requests), with exponential backoff using WaitOne as an additional safeguard.
-            } while (++attempts < maxAttempts && (int)response.StatusCode == 429 && !_cancellationToken.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(1 * attempts)));
+            } while (++attempts < maxAttempts && (int)response.StatusCode == 429 && !WaitRetryDelay(attempts));
 
             return response;
+        }
+
+        /// <summary>
+        /// Acquires a slot from the REST rate limiter if configured.
+        /// </summary>
+        protected virtual void WaitForRestRateLimit()
+        {
+            if (_restRateLimiter != null && !_restRateLimiter.WaitToProceed(TimeSpan.Zero))
+            {
+                Log.Trace("Brokerage.OnMessage(): " + new BrokerageMessageEvent(BrokerageMessageType.Warning, "RateLimit",
+                    "The API request has been rate limited. To avoid this message, please reduce the frequency of API calls."));
+
+                _restRateLimiter.WaitToProceed();
+            }
+        }
+
+        /// <summary>
+        /// Waits for the HTTP 429 retry backoff delay. Returns true if cancelled.
+        /// </summary>
+        protected virtual bool WaitRetryDelay(int attempt)
+        {
+            return _cancellationToken.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(1 * attempt));
+        }
+
+        /// <summary>
+        /// Dispatches a prepared REST request over the underlying <see cref="IRestClient"/>.
+        /// Virtual so unit tests can intercept wire requests without bypassing rate-limiting or signing.
+        /// </summary>
+        protected virtual IRestResponse ExecuteRestClientRequest(IRestRequest request)
+        {
+            return _restClient.Execute(request);
         }
 
         private decimal GetTickerPrice(Order order)

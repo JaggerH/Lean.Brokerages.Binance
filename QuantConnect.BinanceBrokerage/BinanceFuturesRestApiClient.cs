@@ -204,6 +204,7 @@ namespace QuantConnect.Brokerages.Binance
                 return body;
             }
 
+            ApplyFuturesPostOnly(body);
             return body;
         }
 
