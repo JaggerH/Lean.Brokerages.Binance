@@ -17,6 +17,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using QuantConnect.Brokerages.Binance.Extensions;
 using QuantConnect.Brokerages.Binance.Messages;
+using QuantConnect.Configuration;
 using QuantConnect.Logging;
 using QuantConnect.Orders;
 using QuantConnect.Orders.Fees;
@@ -24,6 +25,7 @@ using QuantConnect.Securities;
 using QuantConnect.Util;
 using RestSharp;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -157,6 +159,27 @@ namespace QuantConnect.Brokerages.Binance
         /// request signing is deferred until after rate-limiter acquisition.
         /// </summary>
         protected virtual long RecvWindowMs => DefaultRecvWindowMs;
+
+        /// <summary>
+        /// Default futures leverage applied once per symbol when <c>binance-futures-leverage</c>
+        /// is not configured.
+        /// </summary>
+        internal const int DefaultFuturesLeverageValue = 5;
+
+        private const int UnsupportedLeverageSentinel = -1;
+        private readonly ConcurrentDictionary<string, int> _configuredLeverageBySymbol = new(StringComparer.OrdinalIgnoreCase);
+        private int? _futuresLeverageOverride;
+
+        /// <summary>
+        /// Target futures leverage applied once per symbol before submitting non-reduce-only orders.
+        /// Reads <c>Config.GetInt("binance-futures-leverage", 5)</c> unless overridden (e.g. in tests).
+        /// Values <c>&lt;= 0</c> disable explicit leverage configuration.
+        /// </summary>
+        internal int DefaultFuturesLeverage
+        {
+            get => _futuresLeverageOverride ?? Config.GetInt("binance-futures-leverage", DefaultFuturesLeverageValue);
+            set => _futuresLeverageOverride = value;
+        }
 
         /// <summary>
         /// Event that fires each time an order is filled
@@ -386,6 +409,11 @@ namespace QuantConnect.Brokerages.Binance
             var body = CreateOrderBody(order);
             ApplyClientOrderId(body, order.Type, clientOrderId);
 
+            var brokerageSymbol = body.TryGetValue("symbol", out var symbolObj)
+                ? symbolObj?.ToString()
+                : SymbolMapper.GetBrokerageSymbol(order.Symbol);
+            EnsureFuturesLeverage(order, brokerageSymbol);
+
             var request = new RestRequest($"{ApiPrefix}/{ResolveOrderEndpoint(order)}", Method.POST);
 
             var response = ExecuteRestRequestWithSignature(request, body);
@@ -529,6 +557,109 @@ namespace QuantConnect.Brokerages.Binance
         protected virtual IDictionary<string, object> CreateOrderBody(Order order)
         {
             return CreateOrderBodyCore(order);
+        }
+
+        /// <summary>
+        /// Ensures explicit leverage is set for futures contracts before submitting an order.
+        /// No-op on Spot / Cross Margin clients; overridden by Futures and Portfolio Margin clients.
+        /// </summary>
+        protected virtual void EnsureFuturesLeverage(Order order, string brokerageSymbol)
+        {
+        }
+
+        /// <summary>
+        /// Sets futures leverage once per symbol via signed <c>POST</c> to <paramref name="leverageEndpoint"/>.
+        /// Signed strictly AFTER rate-limiter acquisition via <see cref="ExecuteRestRequestWithSignature"/>,
+        /// with <see cref="RecvWindowMs"/> and RFC 3986 percent-encoding. Never throws or aborts order submission.
+        /// </summary>
+        protected void EnsureFuturesLeverageCore(Order order, string brokerageSymbol, string leverageEndpoint)
+        {
+            if (order == null ||
+                order.SecurityType != SecurityType.CryptoFuture ||
+                string.IsNullOrWhiteSpace(brokerageSymbol) ||
+                string.IsNullOrWhiteSpace(leverageEndpoint))
+            {
+                return;
+            }
+
+            var targetLeverage = DefaultFuturesLeverage;
+            if (targetLeverage <= 0 || IsReduceOnlyOrder(order))
+            {
+                return;
+            }
+
+            if (_configuredLeverageBySymbol.TryGetValue(brokerageSymbol, out var cached) &&
+                (cached == targetLeverage || cached == UnsupportedLeverageSentinel))
+            {
+                return;
+            }
+
+            try
+            {
+                var leverageBody = new Dictionary<string, object>
+                {
+                    ["symbol"] = brokerageSymbol,
+                    ["leverage"] = targetLeverage.ToStringInvariant()
+                };
+                var request = new RestRequest(leverageEndpoint, Method.POST);
+                var response = ExecuteRestRequestWithSignature(request, leverageBody);
+
+                if (response.StatusCode == HttpStatusCode.OK)
+                {
+                    _configuredLeverageBySymbol[brokerageSymbol] = targetLeverage;
+                    Log.Trace($"{GetType().Name}.EnsureFuturesLeverage(): set {brokerageSymbol} leverage to {targetLeverage}x via {leverageEndpoint}.");
+                    return;
+                }
+
+                var (errorCode, errorText) = TryParseBinanceError(response.Content);
+                if (errorCode == -4028)
+                {
+                    _configuredLeverageBySymbol[brokerageSymbol] = UnsupportedLeverageSentinel;
+                    OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, errorCode.Value,
+                        $"{GetType().Name}.EnsureFuturesLeverage(): leverage {targetLeverage}x is not valid for {brokerageSymbol} " +
+                        $"via {leverageEndpoint} ({errorText}); caching skip for this symbol and proceeding with order."));
+                    return;
+                }
+
+                OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, errorCode ?? (int)response.StatusCode,
+                    $"{GetType().Name}.EnsureFuturesLeverage(): failed to set {brokerageSymbol} leverage to {targetLeverage}x " +
+                    $"via {leverageEndpoint}: [{(int)response.StatusCode}] {response.StatusDescription}, Content: {response.Content}, ErrorMessage: {response.ErrorMessage}. Proceeding with order."));
+            }
+            catch (Exception exception)
+            {
+                OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, -1,
+                    $"{GetType().Name}.EnsureFuturesLeverage(): exception setting {brokerageSymbol} leverage to {targetLeverage}x " +
+                    $"via {leverageEndpoint}: {exception.Message}. Proceeding with order."));
+            }
+        }
+
+        /// <summary>
+        /// True when the order explicitly requests reduce-only execution.
+        /// </summary>
+        protected static bool IsReduceOnlyOrder(Order order)
+        {
+            var properties = order?.Properties;
+            if (properties == null || properties is BinanceOrderProperties || properties is ArbitrageOrderProperties)
+            {
+                return false;
+            }
+
+            if (properties is GateOrderProperties { ReduceOnly: true }
+                or BybitOrderProperties { ReduceOnly: true }
+                or dYdXOrderProperties { ReduceOnly: true }
+                or FTXOrderProperties { ReduceOnly: true })
+            {
+                return true;
+            }
+
+            var reduceOnlyProp = properties.GetType().GetProperty("ReduceOnly");
+            if (reduceOnlyProp != null && reduceOnlyProp.CanRead &&
+                (reduceOnlyProp.PropertyType == typeof(bool) || reduceOnlyProp.PropertyType == typeof(bool?)))
+            {
+                return reduceOnlyProp.GetValue(properties) is true;
+            }
+
+            return false;
         }
 
         /// <summary>
@@ -945,7 +1076,7 @@ namespace QuantConnect.Brokerages.Binance
         /// That is the point: production and testnet publish different rules, and the csv can only
         /// hold one of them. Returns null when the venue could not be reached.
         /// </summary>
-        public Messages.ExchangeInfo GetExchangeInfo()
+        public virtual Messages.ExchangeInfo GetExchangeInfo()
         {
             var request = new RestRequest(ExchangeInfoEndpoint, Method.GET);
             var response = ExecuteRestRequest(request);

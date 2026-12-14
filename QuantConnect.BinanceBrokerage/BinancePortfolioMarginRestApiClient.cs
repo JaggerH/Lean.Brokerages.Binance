@@ -92,9 +92,9 @@ namespace QuantConnect.Brokerages.Binance
         protected override string ExchangeInfoEndpoint => $"{_spotApiUrl}/api/v3/exchangeInfo";
 
         /// <summary>Spot exchangeInfo — the base <see cref="GetExchangeInfo"/> already points at it.</summary>
-        public ExchangeInfo GetSpotExchangeInfo() => GetExchangeInfo();
+        public virtual ExchangeInfo GetSpotExchangeInfo() => GetExchangeInfo();
 
-        public ExchangeInfo GetFuturesExchangeInfo()
+        public virtual ExchangeInfo GetFuturesExchangeInfo()
         {
             var request = new RestRequest($"{_futuresApiUrl}/fapi/v1/exchangeInfo", Method.GET);
             var response = ExecuteRestRequest(request);
@@ -130,6 +130,20 @@ namespace QuantConnect.Brokerages.Binance
             throw new NotSupportedException($"{nameof(BinancePortfolioMarginRestApiClient)}: /papi/v1/account is not balance-shaped; use GetPortfolioMarginAccount / GetBalances.");
         public override AccountInformation GetAccountInformation() =>
             throw new NotSupportedException($"{nameof(BinancePortfolioMarginRestApiClient)}: use GetPortfolioMarginAccount / GetBalances.");
+
+        /// <summary>
+        /// Ensures the UM perpetual symbol's leverage is configured (default 5x) before placing
+        /// non-reduce-only UM futures orders via <c>/papi/v1/um/leverage</c>. Never called for Spot Margin orders.
+        /// </summary>
+        protected override void EnsureFuturesLeverage(Order order, string brokerageSymbol)
+        {
+            if (order?.SecurityType != SecurityType.CryptoFuture)
+            {
+                return;
+            }
+
+            EnsureFuturesLeverageCore(order, brokerageSymbol, $"{ApiPrefix}/um/leverage");
+        }
 
         protected override IDictionary<string, object> CreateOrderBody(Order order)
         {

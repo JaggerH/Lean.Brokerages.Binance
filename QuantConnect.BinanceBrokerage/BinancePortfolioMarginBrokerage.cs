@@ -109,6 +109,7 @@ namespace QuantConnect.Brokerages.Binance
 
         protected override IReadOnlyCollection<SecurityType> SupportedSecurityTypes => Products;
         protected override SecurityType GetSupportedSecurityType() => SecurityType.Crypto;
+        protected override bool PublishesSpotFreeCash => false;
 
         internal IReadOnlyCollection<SecurityType> ProductsForTest => SupportedSecurityTypes;
         internal bool CanSubscribeForTest(Symbol symbol) => CanSubscribe(symbol);
@@ -216,12 +217,13 @@ namespace QuantConnect.Brokerages.Binance
         /// <summary>Both products' trading rules, each from its own public host.</summary>
         protected override void SyncSymbolProperties()
         {
-            if (ApiClient is not BinancePortfolioMarginRestApiClient client)
+            if (GetPublicApiClient() is not BinancePortfolioMarginRestApiClient client)
             {
                 return;
             }
             try
             {
+                var spotSynced = false;
                 var spot = client.GetSpotExchangeInfo();
                 if (spot?.Symbols == null || spot.Symbols.Length == 0)
                 {
@@ -230,8 +232,10 @@ namespace QuantConnect.Brokerages.Binance
                 else
                 {
                     VenueSymbolPropertiesSync.Apply($"{MarketName}/{GetType().Name}/spot", BinanceExchangeInfoParser.ParseSpot(MarketName, spot));
+                    spotSynced = true;
                 }
 
+                var futuresSynced = false;
                 var futures = client.GetFuturesExchangeInfo();
                 if (futures?.Symbols == null || futures.Symbols.Length == 0)
                 {
@@ -240,6 +244,12 @@ namespace QuantConnect.Brokerages.Binance
                 else
                 {
                     VenueSymbolPropertiesSync.Apply($"{MarketName}/{GetType().Name}/um", BinanceExchangeInfoParser.ParseFutures(MarketName, futures));
+                    futuresSynced = true;
+                }
+
+                if (spotSynced && futuresSynced)
+                {
+                    SymbolPropertiesSynced = true;
                 }
             }
             catch (Exception exception)
@@ -312,10 +322,9 @@ namespace QuantConnect.Brokerages.Binance
                 }
                 _positionModeVerified = true;
             }
-            // Explicit, not left to the base: touching ApiClient above forced the lazy client, which
-            // opened the user stream, so base.Connect() sees IsConnected and returns before its own
-            // SyncSymbolProperties() call. The sync must happen before any Security is built.
-            SyncSymbolProperties();
+            // base.Connect() now syncs symbol properties before checking IsConnected, so a single
+            // call here handles startup (even when ApiClient above already opened the WS) as well
+            // as daily reconnects without double-fetching exchangeInfo.
             base.Connect();
         }
 

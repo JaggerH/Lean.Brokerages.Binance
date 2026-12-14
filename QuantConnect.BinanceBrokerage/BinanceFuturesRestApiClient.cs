@@ -179,6 +179,15 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// Ensures the symbol's leverage is configured (default 5x) before placing non-reduce-only futures orders.
+        /// Inherited by <see cref="BinanceCoinFuturesRestApiClient"/>, using <c>/fapi/v1/leverage</c> or <c>/dapi/v1/leverage</c>.
+        /// </summary>
+        protected override void EnsureFuturesLeverage(Orders.Order order, string brokerageSymbol)
+        {
+            EnsureFuturesLeverageCore(order, brokerageSymbol, $"{ApiPrefix}/leverage");
+        }
+
+        /// <summary>
         /// Resolves the REST endpoint used to place an order, selecting
         /// the algorithmic order endpoint when required.
         /// </summary>

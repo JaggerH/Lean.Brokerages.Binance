@@ -690,6 +690,43 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// True only when this brokerage instance fronts a pure cash Spot wallet (not Cross Margin,
+        /// not Futures, not Portfolio Margin) whose free balances should be published to
+        /// <see cref="BrokerageDataService"/> to guard split-account Spot buys.
+        /// </summary>
+        protected virtual bool PublishesSpotFreeCash =>
+            GetSupportedSecurityType() == SecurityType.Crypto &&
+            _connectionMode != BinanceConnectionMode.CrossMarginToken &&
+            _algorithm?.BrokerageModel?.AccountType != AccountType.Margin &&
+            (_apiClientLazy?.IsValueCreated != true || ApiClient is BinanceSpotRestApiClient);
+
+        /// <summary>
+        /// Publishes pure Spot free (unlocked) balances to <see cref="BrokerageDataService"/> so
+        /// split-account sizing guards know the real Spot wallet free cash separately from any
+        /// Futures wallet summed into Lean's <c>CashBook</c>.
+        /// </summary>
+        internal void PublishSpotFreeCash(IEnumerable<Messages.BalanceEntry> balances)
+        {
+            if (balances == null || string.IsNullOrWhiteSpace(MarketName))
+            {
+                return;
+            }
+
+            var freeByAsset = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in balances)
+            {
+                if (entry == null || string.IsNullOrWhiteSpace(entry.Asset))
+                {
+                    continue;
+                }
+
+                freeByAsset[entry.Asset.LazyToUpper()] = entry.Free;
+            }
+
+            BrokerageDataService.Instance.UpdateSpotFreeCash(MarketName, freeByAsset, DateTime.UtcNow);
+        }
+
+        /// <summary>
         /// One sweep, plus the margin write for the account types that have one. Cross margin is the
         /// only client whose <c>/account</c> reply carries the borrowing fields, and the reply is read
         /// ONCE here and shared with the margin write: two reads of the same endpoint a moment apart
@@ -703,7 +740,18 @@ namespace QuantConnect.Brokerages.Binance
             // and those account-level fields are not on FuturesAccountInformation yet.
             if (apiClient is not BinanceCrossMarginRestApiClient crossMargin)
             {
-                return SweepAccount(apiClient.GetCashBalance, apiClient.GetAccountHoldings);
+                var publishSpotFreeCash = PublishesSpotFreeCash && apiClient is BinanceSpotRestApiClient;
+                return SweepAccount(
+                    () =>
+                    {
+                        var balances = apiClient.GetCashBalance();
+                        if (publishSpotFreeCash && balances != null)
+                        {
+                            PublishSpotFreeCash(balances);
+                        }
+                        return balances;
+                    },
+                    apiClient.GetAccountHoldings);
             }
 
             Messages.AccountInformation account = null;
@@ -1006,6 +1054,18 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         protected virtual IWebSocket CreateWebSocket() => new WebSocketClientWrapper();
 
+        private volatile bool _symbolPropertiesSynced;
+
+        /// <summary>
+        /// Tracks whether <see cref="SyncSymbolProperties"/> has completed a successful sync
+        /// from the venue's public <c>exchangeInfo</c> endpoint during this run.
+        /// </summary>
+        protected bool SymbolPropertiesSynced
+        {
+            get => _symbolPropertiesSynced;
+            set => _symbolPropertiesSynced = value;
+        }
+
         /// <summary>
         /// Checks if the websocket connection is connected or in the process of connecting
         /// WebSocket is responsible for Binance UserData stream only.
@@ -1017,12 +1077,27 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         public override void Connect()
         {
+            var syncedNow = false;
+            if (!_symbolPropertiesSynced)
+            {
+                // Trading rules come from the exchange, not from the csv snapshot - before any
+                // Security is constructed (BrokerageSetupHandler connects first, initializes after).
+                // Must run BEFORE the IsConnected early-return: at startup either _apiClientLazy has
+                // not been created yet (IsConnected == true) or GetCashBalance()/GetAccountHoldings()
+                // already opened the private WS (WebSocket.IsOpen == true -> IsConnected == true).
+                SyncSymbolProperties();
+                syncedNow = true;
+            }
+
             if (IsConnected)
                 return;
 
-            // Trading rules come from the exchange, not from the csv snapshot - before any
-            // Security is constructed (BrokerageSetupHandler connects first, initializes after).
-            SyncSymbolProperties();
+            if (!syncedNow)
+            {
+                // Daily 23.5h reconnect or reconnect after disconnect: refresh exchange rules
+                // without double-fetching when we already ran above.
+                SyncSymbolProperties();
+            }
 
             // cannot reach this code if rest api client is not created
             // WebSocket is  responsible for Binance UserData stream only
@@ -1047,7 +1122,7 @@ namespace QuantConnect.Brokerages.Binance
         {
             try
             {
-                var info = ApiClient.GetExchangeInfo();
+                var info = GetPublicApiClient().GetExchangeInfo();
                 if (info?.Symbols == null || info.Symbols.Length == 0)
                 {
                     Log.Error($"{GetType().Name}.SyncSymbolProperties(): could not fetch exchangeInfo - " +
@@ -1060,6 +1135,7 @@ namespace QuantConnect.Brokerages.Binance
                     ? BinanceExchangeInfoParser.ParseFutures(MarketName, info)
                     : BinanceExchangeInfoParser.ParseSpot(MarketName, info);
                 VenueSymbolPropertiesSync.Apply($"{MarketName}/{GetType().Name}", rows);
+                _symbolPropertiesSynced = true;
             }
             catch (Exception exception)
             {
@@ -1113,8 +1189,17 @@ namespace QuantConnect.Brokerages.Binance
         /// <returns></returns>
         public override List<CashAmount> GetCashBalance()
         {
-            var balances = ApiClient.GetCashBalance();
-            if (balances == null || !balances.Any())
+            var apiClient = ApiClient;
+            var balances = apiClient.GetCashBalance();
+            if (balances == null)
+                return new List<CashAmount>();
+
+            if (PublishesSpotFreeCash && apiClient is BinanceSpotRestApiClient)
+            {
+                PublishSpotFreeCash(balances);
+            }
+
+            if (!balances.Any())
                 return new List<CashAmount>();
 
             if (balances.Any(b => b.Asset.Equals("BNFCR", StringComparison.InvariantCultureIgnoreCase)))

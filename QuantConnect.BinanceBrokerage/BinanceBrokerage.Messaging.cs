@@ -31,6 +31,7 @@ using QuantConnect.Data;
 using System.Linq;
 using QuantConnect.Brokerages.Binance.Extensions;
 using QuantConnect.Brokerages.Binance.Enums;
+using QuantConnect.Util;
 
 namespace QuantConnect.Brokerages.Binance
 {
@@ -719,6 +720,7 @@ namespace QuantConnect.Brokerages.Binance
                     ExecutionId = BinanceFillExtensions.QualifyExecutionId(data.Symbol, data.TradeId)
                 };
 
+                AdjustSpotFreeCashForFill(orderEvent);
                 OnOrderEvent(orderEvent);
             }
             catch (Exception e)
@@ -726,6 +728,66 @@ namespace QuantConnect.Brokerages.Binance
                 Log.Error(e);
                 throw;
             }
+        }
+
+        private void AdjustSpotFreeCashForFill(OrderEvent orderEvent)
+        {
+            if (!PublishesSpotFreeCash || orderEvent == null || string.IsNullOrWhiteSpace(MarketName))
+            {
+                return;
+            }
+
+            if ((orderEvent.Status != OrderStatus.Filled && orderEvent.Status != OrderStatus.PartiallyFilled) ||
+                orderEvent.FillQuantity == 0m ||
+                orderEvent.FillPrice <= 0m ||
+                orderEvent.Symbol == null ||
+                orderEvent.Symbol.SecurityType != SecurityType.Crypto)
+            {
+                return;
+            }
+
+            var quoteCurrency = TryResolveQuoteCurrency(orderEvent.Symbol);
+            if (string.IsNullOrWhiteSpace(quoteCurrency))
+            {
+                return;
+            }
+
+            var notional = Math.Abs(orderEvent.FillQuantity) * orderEvent.FillPrice;
+            var delta = orderEvent.FillQuantity > 0m
+                ? -(notional * 1.002m)
+                : notional * 0.998m;
+
+            BrokerageDataService.Instance.AdjustSpotFreeCash(MarketName, quoteCurrency, delta);
+        }
+
+        private string TryResolveQuoteCurrency(Symbol symbol)
+        {
+            if (symbol == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                if (_algorithm?.Securities != null &&
+                    _algorithm.Securities.TryGetValue(symbol, out var security) &&
+                    !string.IsNullOrWhiteSpace(security?.QuoteCurrency?.Symbol))
+                {
+                    return security.QuoteCurrency.Symbol;
+                }
+
+                if (CurrencyPairUtil.TryDecomposeCurrencyPair(symbol, out _, out var quoteCurrency) &&
+                    !string.IsNullOrWhiteSpace(quoteCurrency))
+                {
+                    return quoteCurrency;
+                }
+            }
+            catch
+            {
+                // Defensive: missing symbol metadata must never break fill reporting.
+            }
+
+            return null;
         }
 
         internal void OnNewBrokerageOrder(Execution execution)
