@@ -693,11 +693,14 @@ namespace QuantConnect.Brokerages.Binance
         /// True only when this brokerage instance fronts a pure cash Spot wallet (not Cross Margin,
         /// not Futures, not Portfolio Margin) whose free balances should be published to
         /// <see cref="BrokerageDataService"/> to guard split-account Spot buys.
+        /// Note: intentionally does NOT reject <c>_algorithm.BrokerageModel.AccountType == Margin</c>,
+        /// because under <c>CompositeBrokerage</c> the outer <c>CompositeBrokerageModel</c> defaults
+        /// to <c>AccountType.Margin</c> (for the UM Futures leg) while the inner Spot brokerage runs
+        /// pure cash Spot (<see cref="BinanceSpotRestApiClient"/> / <see cref="BinanceGlobalSpotRestApiClient"/>).
         /// </summary>
         protected virtual bool PublishesSpotFreeCash =>
             GetSupportedSecurityType() == SecurityType.Crypto &&
             _connectionMode != BinanceConnectionMode.CrossMarginToken &&
-            _algorithm?.BrokerageModel?.AccountType != AccountType.Margin &&
             (_apiClientLazy?.IsValueCreated != true || ApiClient is BinanceSpotRestApiClient);
 
         /// <summary>

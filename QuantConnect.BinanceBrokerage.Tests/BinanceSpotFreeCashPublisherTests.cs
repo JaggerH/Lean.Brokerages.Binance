@@ -102,6 +102,44 @@ namespace QuantConnect.Tests.Brokerages.Binance
         }
 
         [Test]
+        public void PureSpot_UnderCompositeMarginAccountType_StillPublishesSpotFreeCashAndAdjustsOnFill()
+        {
+            // Under CompositeBrokerage (Spot + UM Futures), the outer CompositeBrokerageModel defaults
+            // to AccountType.Margin while the inner Spot leg uses StandardListenKey + BinanceGlobalSpotRestApiClient.
+            var spotClient = new StubSpotClient(new BalanceEntry[]
+            {
+                new SpotBalance { Asset = "USDT", Free = 42.50m, Locked = 100.00m }
+            });
+            var ordersByBrokerId = new Dictionary<string, List<Order>>();
+            var algorithm = CreateAlgorithm(AccountType.Margin, ordersByBrokerId);
+
+            // dataWsUrl == orderWsUrl -> StandardListenKey (NOT CrossMarginToken), with pure Spot REST client
+            using var brokerage = new TestSpotBrokerage(spotClient, algorithm, SpotDataWs, SpotDataWs);
+
+            var cashAmounts = brokerage.GetCashBalance();
+            Assert.AreEqual(142.50m, cashAmounts.Single(c => c.Currency == "USDT").Amount);
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetSpotFreeCash(Market.Binance, "USDT", out var freeUsdt, out _),
+                "Pure Spot under CompositeBrokerageModel (AccountType.Margin) must still publish SpotFreeCash");
+            Assert.AreEqual(42.50m, freeUsdt);
+
+            // Live Spot Buy fill under CompositeBrokerageModel must also adjust SpotFreeCash
+            var symbol = Symbol.Create("ETHUSDT", SecurityType.Crypto, Market.Binance);
+            var buyOrder = new LimitOrder(symbol, 0.01m, 2000m, DateTime.UtcNow);
+            buyOrder.BrokerId.Add("7001");
+            ordersByBrokerId["7001"] = new List<Order> { buyOrder };
+            brokerage.CachedOrderIDs = new ConcurrentDictionary<int, Order> { [7] = buyOrder };
+
+            brokerage.OnFillOrder(ParseExecution(@"{
+                ""e"":""executionReport"",""s"":""ETHUSDT"",""S"":""BUY"",""o"":""LIMIT"",
+                ""x"":""TRADE"",""X"":""FILLED"",""i"":""7001"",""l"":""0.01"",""L"":""2000"",
+                ""t"":""7701"",""T"":1765700004000
+            }"));
+
+            Assert.IsTrue(BrokerageDataService.Instance.TryGetSpotFreeCash(Market.Binance, "USDT", out var afterFill, out _));
+            Assert.AreEqual(42.50m - (0.01m * 2000m * 1.002m), afterFill);
+        }
+
+        [Test]
         public void PureSpot_SweepAccountWithMargin_PublishesFreeWithSingleBalanceFetch()
         {
             var spotClient = new StubSpotClient(new BalanceEntry[]
@@ -315,12 +353,13 @@ namespace QuantConnect.Tests.Brokerages.Binance
         {
             private readonly BinanceBaseRestApiClient _apiClient;
 
-            public TestSpotBrokerage(BinanceBaseRestApiClient apiClient, IAlgorithm algorithm)
+            public TestSpotBrokerage(BinanceBaseRestApiClient apiClient, IAlgorithm algorithm,
+                string dataWsUrl = SpotDataWs, string orderWsUrl = SpotOrderWsApi)
                 : base(Market.Binance)
             {
                 _apiClient = apiClient;
                 PrivateSubscribeAckTimeout = TimeSpan.FromMilliseconds(10);
-                Initialize(SpotDataWs, SpotOrderWsApi, SpotRestUrl, "key", "secret", algorithm, null, null, Market.Binance);
+                Initialize(dataWsUrl, orderWsUrl, SpotRestUrl, "key", "secret", algorithm, null, null, Market.Binance);
             }
 
             public void SweepForTest(BinanceBaseRestApiClient apiClient) => SweepAccountWithMargin(apiClient);
