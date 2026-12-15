@@ -517,6 +517,11 @@ namespace QuantConnect.Tests.Brokerages.Binance
             public override IEnumerable<OpenOrder> GetOpenOrders() => Array.Empty<OpenOrder>();
             public override BalanceEntry[] GetCashBalance() => Array.Empty<BalanceEntry>();
             public override List<Holding> GetAccountHoldings() => new();
+            public override FuturesAccountInformation GetFuturesAccountInformation() => new()
+            {
+                Assets = new List<FutureBalance>(),
+                Positions = new List<FuturePosition>()
+            };
         }
 
         private sealed class StubPortfolioMarginRestApiClient : BinancePortfolioMarginRestApiClient

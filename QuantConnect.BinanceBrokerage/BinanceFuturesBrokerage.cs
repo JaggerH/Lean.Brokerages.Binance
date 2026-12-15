@@ -18,6 +18,7 @@ using QuantConnect.Data;
 using QuantConnect.Util;
 using QuantConnect.Packets;
 using QuantConnect.Securities;
+using QuantConnect.Securities.UnifiedMargin;
 using QuantConnect.Interfaces;
 using QuantConnect.Logging;
 using QuantConnect.Configuration;
@@ -188,6 +189,81 @@ namespace QuantConnect.Brokerages.Binance
         protected override SecurityType GetSupportedSecurityType()
         {
             return SecurityType.CryptoFuture;
+        }
+
+        /// <summary>
+        /// One sweep off <c>/fapi/v2/account</c>: reads the full USD-M Futures account snapshot ONCE
+        /// and derives balances, positions, and the live account-level margin slot from that same
+        /// reply (no duplicate HTTP call and no cross-snapshot skew).
+        /// Coin-M (<see cref="BinanceCoinFuturesRestApiClient"/>) is intentionally excluded because
+        /// its balances and margin are coin-denominated rather than USD/USDT-denominated.
+        /// </summary>
+        protected override List<Holding> SweepAccountWithMargin(BinanceBaseRestApiClient apiClient)
+        {
+            if (apiClient is not BinanceFuturesRestApiClient futuresClient || apiClient is BinanceCoinFuturesRestApiClient)
+            {
+                return base.SweepAccountWithMargin(apiClient);
+            }
+
+            FuturesAccountInformation account = null;
+            return SweepAccount(
+                () =>
+                {
+                    account = futuresClient.GetFuturesAccountInformation();
+                    return account == null ? null : BinanceFuturesRestApiClient.ToCashBalances(account);
+                },
+                () => futuresClient.ToHoldings(account),
+                () => WriteFuturesMargin(account));
+        }
+
+        /// <summary>
+        /// Publishes the USD-M Futures account-level margin slot from <c>GET /fapi/v2/account</c>
+        /// into <see cref="BrokerageDataService"/> under <see cref="BinanceBrokerage.MarketName"/>.
+        /// </summary>
+        /// <remarks>
+        /// Guard: writes nothing when <c>totalMarginBalance</c>, <c>availableBalance</c>, or
+        /// <c>totalMaintMargin</c> is absent from the payload so partial/legacy/Coin-M fixtures
+        /// never poison the margin slot with a fresh <c>0</c>.
+        /// <para>
+        /// Rate convention matches <c>BrokerageMarginRatioSource</c> (1 = liquidation line, higher
+        /// is safer, 0 when flat so <c>IsFreshFlat</c> reports infinite headroom):
+        /// <c>MaintenanceMarginRate = totalMaintMargin &gt; 0 ? totalMarginBalance / totalMaintMargin : 0</c>,
+        /// <c>InitialMarginRate = totalInitialMargin &gt; 0 ? totalMarginBalance / totalInitialMargin : 0</c>.
+        /// </para>
+        /// </remarks>
+        internal void WriteFuturesMargin(FuturesAccountInformation account)
+        {
+            if (account?.TotalMarginBalance == null
+                || account.AvailableBalance == null
+                || account.TotalMaintMargin == null)
+            {
+                Log.Error($"{nameof(BinanceFuturesBrokerage)}.WriteFuturesMargin(): {MarketName} /fapi/v2/account " +
+                          "reply lacks totalMarginBalance, availableBalance, or totalMaintMargin; margin slot left as it was.");
+                return;
+            }
+
+            var marginBalance = account.TotalMarginBalance.Value;
+            var availableMargin = account.AvailableBalance.Value;
+            var initialMarginUsed = account.TotalInitialMargin ?? 0m;
+            var maintMarginUsed = account.TotalMaintMargin.Value;
+            var initialMarginRate = initialMarginUsed > 0m ? marginBalance / initialMarginUsed : 0m;
+            var maintenanceMarginRate = maintMarginUsed > 0m ? marginBalance / maintMarginUsed : 0m;
+            var venueTimeUtc = account.UpdateTime > 0
+                ? Time.UnixMillisecondTimeStampToDateTime(account.UpdateTime)
+                : default;
+
+            BrokerageDataService.Instance.UpdateMargin(MarketName, new BrokerageDataService.AccountMarginData
+            {
+                TotalEquity = marginBalance,
+                AvailableMargin = availableMargin,
+                MarginBalance = marginBalance,
+                InitialMarginUsed = initialMarginUsed,
+                MaintenanceMarginUsed = maintMarginUsed,
+                InitialMarginRate = initialMarginRate,
+                MaintenanceMarginRate = maintenanceMarginRate,
+                TotalLiability = 0m,
+                VenueTimeUtc = venueTimeUtc
+            });
         }
 
         private protected override Dictionary<TickType, DataQueueHandlerSubscriptionManager> CreateSubscriptionManager(

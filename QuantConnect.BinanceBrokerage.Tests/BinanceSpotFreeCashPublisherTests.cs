@@ -443,6 +443,11 @@ namespace QuantConnect.Tests.Brokerages.Binance
             public override void StopSession() { }
             public override BalanceEntry[] GetCashBalance() => _balances;
             public override List<Holding> GetAccountHoldings() => new();
+            public override FuturesAccountInformation GetFuturesAccountInformation() => new()
+            {
+                Assets = _balances.OfType<FutureBalance>().ToList(),
+                Positions = new List<FuturePosition>()
+            };
         }
 
         private sealed class StubCrossMarginClient : BinanceCrossMarginRestApiClient

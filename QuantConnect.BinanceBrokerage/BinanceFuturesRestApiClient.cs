@@ -147,6 +147,32 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// Gets the full futures account snapshot (<c>GET /fapi/v2/account</c> for USD-M Futures),
+        /// including balances, positions, and account-level margin totals.
+        /// </summary>
+        public virtual FuturesAccountInformation GetFuturesAccountInformation()
+        {
+            return GetFuturesAccountInformation(_prefixV2);
+        }
+
+        /// <summary>
+        /// Gets the full futures account snapshot for the specified API prefix
+        /// (<c>/fapi/v2/account</c> for USD-M or <c>/dapi/v1/account</c> for Coin-M).
+        /// </summary>
+        protected FuturesAccountInformation GetFuturesAccountInformation(string apiPrefix)
+        {
+            var request = new RestRequest($"{apiPrefix}/account", Method.GET);
+
+            var response = ExecuteRestRequestWithSignature(request);
+            if (response.StatusCode != HttpStatusCode.OK)
+            {
+                throw new Exception($"BinanceBrokerage.GetFuturesAccountInformation: request failed: [{(int)response.StatusCode}] {response.StatusDescription}, Content: {response.Content}, ErrorMessage: {response.ErrorMessage}");
+            }
+
+            return JsonConvert.DeserializeObject<FuturesAccountInformation>(response.Content, new FuturesAccountConverter());
+        }
+
+        /// <summary>
         /// Retrieves the current account holdings for a specified API prefix from the Binance brokerage.
         /// </summary>
         /// <param name="apiPrefix">
@@ -157,18 +183,21 @@ namespace QuantConnect.Brokerages.Binance
         /// </returns>
         protected List<Holding> GetAccountHoldings(string apiPrefix)
         {
-            var request = new RestRequest($"{apiPrefix}/account", Method.GET);
+            return ToHoldings(GetFuturesAccountInformation(apiPrefix));
+        }
 
-            var response = ExecuteRestRequestWithSignature(request);
-            if (response.StatusCode != HttpStatusCode.OK)
+        /// <summary>
+        /// Converts non-zero futures positions from a <see cref="FuturesAccountInformation"/> reply into LEAN <see cref="Holding"/>s.
+        /// </summary>
+        internal List<Holding> ToHoldings(FuturesAccountInformation account)
+        {
+            if (account?.Positions == null)
             {
-                throw new Exception($"BinanceBrokerage.GetCashBalance: request failed: [{(int)response.StatusCode}] {response.StatusDescription}, Content: {response.Content}, ErrorMessage: {response.ErrorMessage}");
+                return new List<Holding>();
             }
 
-            return JsonConvert
-                .DeserializeObject<FuturesAccountInformation>(response.Content)
-                .Positions
-                .Where(p => p.PositionAmt != 0)
+            return account.Positions
+                .Where(p => p != null && p.PositionAmt != 0)
                 .Select(x => new Holding
                 {
                     Symbol = SymbolMapper.GetLeanSymbol(x.Symbol, SecurityType.CryptoFuture, Market.Binance),
@@ -176,6 +205,23 @@ namespace QuantConnect.Brokerages.Binance
                     Quantity = x.PositionAmt,
                 })
                 .ToList();
+        }
+
+        /// <summary>
+        /// Extracts non-zero asset balances (plus BNFCR) from a <see cref="FuturesAccountInformation"/> reply,
+        /// matching <see cref="BinanceBaseRestApiClient.ToCashBalances"/>.
+        /// </summary>
+        internal static BalanceEntry[] ToCashBalances(FuturesAccountInformation account)
+        {
+            if (account?.Assets == null)
+            {
+                return Array.Empty<BalanceEntry>();
+            }
+
+            return account.Assets
+                .Where(s => s != null && (s.Amount != 0 || string.Equals(s.Asset, "BNFCR", StringComparison.OrdinalIgnoreCase)))
+                .Cast<BalanceEntry>()
+                .ToArray();
         }
 
         /// <summary>

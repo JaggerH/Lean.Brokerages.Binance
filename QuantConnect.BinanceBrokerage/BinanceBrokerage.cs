@@ -737,10 +737,9 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         protected virtual List<Holding> SweepAccountWithMargin(BinanceBaseRestApiClient apiClient)
         {
-            // TODO: the futures clients could fill the same slot from /fapi/v2/account
-            // (totalMarginBalance / availableBalance / totalInitialMargin / totalMaintMargin), which
-            // GetAccountHoldings already reads. Not done: production does not run futures mode here,
-            // and those account-level fields are not on FuturesAccountInformation yet.
+            // USD-M Futures overrides this method in BinanceFuturesBrokerage to publish the margin
+            // slot from a single GET /fapi/v2/account call; Portfolio Margin overrides it in
+            // BinancePortfolioMarginBrokerage. Coin-M Futures stays on the base path (coin-margined).
             if (apiClient is not BinanceCrossMarginRestApiClient crossMargin)
             {
                 var publishSpotFreeCash = PublishesSpotFreeCash && apiClient is BinanceSpotRestApiClient;

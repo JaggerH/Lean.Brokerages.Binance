@@ -53,6 +53,14 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// Gets the full Coin-M futures account snapshot (<c>GET /dapi/v1/account</c>).
+        /// </summary>
+        public override FuturesAccountInformation GetFuturesAccountInformation()
+        {
+            return GetFuturesAccountInformation(_prefix);
+        }
+
+        /// <summary>
         /// Gets all open positions
         /// </summary>
         /// <returns>The list of all account holdings</returns>
