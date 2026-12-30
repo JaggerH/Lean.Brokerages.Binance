@@ -353,21 +353,43 @@ namespace QuantConnect.Tests.Brokerages.Binance
             var history = new List<(long TimeMs, decimal Rate)>(oneHourCount + fourHourCount + eightHourCount);
             var cursorMs = ToMs(new DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc));
 
-            for (var i = 0; i < oneHourCount; i++)
+            AppendRegime(history, ref cursorMs, oneHourCount, 1);
+            AppendRegime(history, ref cursorMs, fourHourCount, 4);
+            AppendRegime(history, ref cursorMs, eightHourCount, 8);
+
+            var productionUri = new Uri(ProductionFuturesUrl);
+            var client = new StubFuturesRestApiClient(ProductionFuturesUrl, req =>
+                SimulateMainnetFundingRateEndpoint(productionUri, req, history));
+            using var brokerage = new StubFuturesBrokerage(client);
+
+            var records = brokerage.GetFundingRateHistory(BtcPerp, requestedLimit);
+
+            AssertAllRequestsRespectMainnetWaf(client.BaseUrl, client.CapturedRequests);
+            Assert.AreEqual(requestedLimit, records.Count);
+            for (var i = 0; i < requestedLimit; i++)
             {
-                history.Add((cursorMs + (i % 3), (history.Count + 1) * 0.000001m));
-                cursorMs += 1L * 3_600_000L;
+                var expected = history[history.Count - 1 - i];
+                Assert.AreEqual(DateTimeOffset.FromUnixTimeMilliseconds(expected.TimeMs).UtcDateTime, records[i].SettlementTimeUtc,
+                    $"mismatch at index {i}");
+                Assert.AreEqual(expected.Rate, records[i].Rate, $"rate mismatch at index {i}");
+                if (i > 0)
+                {
+                    Assert.Less(records[i].SettlementTimeUtc, records[i - 1].SettlementTimeUtc);
+                }
             }
-            for (var i = 0; i < fourHourCount; i++)
-            {
-                history.Add((cursorMs + (i % 3), (history.Count + 1) * 0.000001m));
-                cursorMs += 4L * 3_600_000L;
-            }
-            for (var i = 0; i < eightHourCount; i++)
-            {
-                history.Add((cursorMs + (i % 3), (history.Count + 1) * 0.000001m));
-                cursorMs += 8L * 3_600_000L;
-            }
+        }
+
+        [TestCase(500, 900, 100, 384)]
+        [TestCase(500, 1200, 100, 1000)]
+        public void GetFundingRateHistory_SandwichRegime_8hTo1hTo8h_ReanchorsMidWaveAndBridgesWithoutGaps(
+            int preEightHourCount, int midOneHourCount, int postEightHourCount, int requestedLimit)
+        {
+            var history = new List<(long TimeMs, decimal Rate)>(preEightHourCount + midOneHourCount + postEightHourCount);
+            var cursorMs = ToMs(new DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+
+            AppendRegime(history, ref cursorMs, preEightHourCount, 8);
+            AppendRegime(history, ref cursorMs, midOneHourCount, 1);
+            AppendRegime(history, ref cursorMs, postEightHourCount, 8);
 
             var productionUri = new Uri(ProductionFuturesUrl);
             var client = new StubFuturesRestApiClient(ProductionFuturesUrl, req =>
@@ -787,6 +809,20 @@ namespace QuantConnect.Tests.Brokerages.Binance
         }
 
         private static long ToMs(DateTime utc) => new DateTimeOffset(utc).ToUnixTimeMilliseconds();
+
+        private static void AppendRegime(List<(long TimeMs, decimal Rate)> history, ref long cursorMs, int count, int intervalHours)
+        {
+            var stepMs = intervalHours * 3_600_000L;
+            for (var i = 0; i < count; i++)
+            {
+                if (history.Count > 0)
+                {
+                    cursorMs += stepMs;
+                }
+
+                history.Add((cursorMs + (history.Count % 3), (history.Count + 1) * 0.000001m));
+            }
+        }
 
         private static string ResolveUri(Uri baseUrl, IRestRequest request) =>
             new RestClient(baseUrl).BuildUri(request).AbsoluteUri;

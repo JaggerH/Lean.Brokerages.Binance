@@ -35,7 +35,7 @@ namespace QuantConnect.Brokerages.Binance
         private const long EightHoursMilliseconds = 8L * OneHourMilliseconds;
         private const long MinWaveLookbackMilliseconds = EightHoursMilliseconds + OneHourMilliseconds;
         private const long MaxUnixTimeMilliseconds = 253_402_300_799_999L;
-        private const int FundingHistoryMaxPagesCap = 15;
+        private const int FundingHistoryMaxPagesCap = 20;
         private const int IntervalInferenceWindowSize = 5;
         private const int MaxWaveReanchors = 3;
         private const int PremiumKlinePageLimit = 1500;
@@ -142,11 +142,10 @@ namespace QuantConnect.Brokerages.Binance
                             }
                         }
 
-                        // Dynamic overshoot re-anchoring (e.g. 1h -> 4h -> 8h interval relaxation):
-                        // if the first probe page of a wave reveals much denser historical settlements
-                        // than inferred from targetEndMs, discard the ancient probe and re-anchor closer.
-                        if (isWaveFirstPage &&
-                            rawCount >= FundingRatePageLimit &&
+                        // Dynamic overshoot re-anchoring (e.g. 1h -> 4h -> 8h relaxation or 8h -> 1h -> 8h sandwich):
+                        // if any full unbridged page reveals denser historical settlements that exceed the
+                        // remaining page budget (or first-page ideal budget), discard the ancient pages and re-anchor closer.
+                        if (rawCount >= FundingRatePageLimit &&
                             maxPageTimeMs < targetEndMs &&
                             reanchorCount < MaxWaveReanchors)
                         {
@@ -157,17 +156,24 @@ namespace QuantConnect.Brokerages.Binance
                                 var projectedAdditionalPages = (gapToTargetMs + observedSpanMs - 1) / observedSpanMs;
                                 var remainingBudget = maxForwardPages - forwardPages;
                                 var idealAdditionalPages = ((remaining + FundingRatePageLimit - 1) / FundingRatePageLimit) + 1;
-                                if (projectedAdditionalPages > remainingBudget || projectedAdditionalPages > idealAdditionalPages)
+                                if (remainingBudget >= 1 &&
+                                    ((isWaveFirstPage && projectedAdditionalPages > idealAdditionalPages) ||
+                                     projectedAdditionalPages > remainingBudget))
                                 {
                                     var observedIntervalMs = Math.Clamp(
                                         observedSpanMs / (page.Count - 1),
                                         OneHourMilliseconds,
                                         EightHoursMilliseconds);
+                                    var recordsToFetch = Math.Min(
+                                        remaining,
+                                        Math.Max(1, remainingBudget * FundingRatePageLimit - 12));
                                     var reanchorLookbackMs = Math.Max(
                                         MinWaveLookbackMilliseconds,
-                                        (long)remaining * observedIntervalMs + observedIntervalMs);
+                                        (long)recordsToFetch * observedIntervalMs + EightHoursMilliseconds);
                                     var reanchorStartMs = Math.Max(0L, targetEndMs - reanchorLookbackMs);
-                                    if (reanchorStartMs > maxPageTimeMs && reanchorStartMs < targetEndMs)
+                                    if (reanchorStartMs > maxPageTimeMs &&
+                                        reanchorStartMs > cursorStartTimeMs &&
+                                        reanchorStartMs < targetEndMs)
                                     {
                                         waveBuffer.Clear();
                                         waveStartMs = reanchorStartMs;
@@ -175,6 +181,7 @@ namespace QuantConnect.Brokerages.Binance
                                         waveMinMs = oldestFetchedMs;
                                         reanchored = true;
                                         reanchorCount++;
+                                        isWaveFirstPage = true;
                                         continue;
                                     }
                                 }
