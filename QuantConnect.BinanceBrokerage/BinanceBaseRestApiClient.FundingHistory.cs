@@ -29,6 +29,11 @@ namespace QuantConnect.Brokerages.Binance
     {
         private const int FundingRateMinLimit = 1;
         private const int FundingRateMaxLimit = 1000;
+        private const int FundingRatePageLimit = 100;
+        private const long OneHourMilliseconds = 3_600_000L;
+        private const long EightHoursMilliseconds = 8L * OneHourMilliseconds;
+        private const int FundingHistoryMaxPagesCap = 15;
+        private const int IntervalInferenceWindowSize = 25;
         private const int PremiumKlinePageLimit = 1500;
         private const long OneMinuteMilliseconds = 60_000L;
         private const int PremiumHistoryMaxPages = 500;
@@ -36,6 +41,8 @@ namespace QuantConnect.Brokerages.Binance
         /// <summary>
         /// Fetches settled funding rate history from the public futures endpoint
         /// (<c>GET {futuresApiPrefix}/fundingRate</c>) and returns records newest-first.
+        /// Enforces <c>limit &lt;= 100</c> and never sends <c>endTime</c> to stay compatible
+        /// with Binance mainnet CloudFront WAF rules.
         /// </summary>
         protected List<FundingRateRecord> GetFundingRateHistoryCore(string futuresApiPrefix, string brokerageSymbol, int limit = 100)
         {
@@ -45,7 +52,122 @@ namespace QuantConnect.Brokerages.Binance
             }
 
             var clampedLimit = Math.Clamp(limit, FundingRateMinLimit, FundingRateMaxLimit);
-            var endpoint = $"{futuresApiPrefix}/fundingRate?symbol={Uri.EscapeDataString(brokerageSymbol)}&limit={clampedLimit}";
+            var escapedSymbol = Uri.EscapeDataString(brokerageSymbol);
+
+            var firstPageLimit = Math.Min(clampedLimit, FundingRatePageLimit);
+            if (!TryFetchFundingRatePage(futuresApiPrefix, escapedSymbol, brokerageSymbol, firstPageLimit, null, out var firstPage, out var firstRawCount) ||
+                firstPage.Count == 0)
+            {
+                return new List<FundingRateRecord>();
+            }
+
+            var byTime = new Dictionary<long, FundingRateRecord>(clampedLimit);
+            var oldestFetchedMs = long.MaxValue;
+            foreach (var entry in firstPage)
+            {
+                byTime[entry.FundingTimeMs] = entry.Record;
+                if (entry.FundingTimeMs < oldestFetchedMs)
+                {
+                    oldestFetchedMs = entry.FundingTimeMs;
+                }
+            }
+
+            if (clampedLimit > FundingRatePageLimit && firstRawCount >= FundingRatePageLimit)
+            {
+                var maxForwardPages = Math.Min(
+                    FundingHistoryMaxPagesCap,
+                    ((clampedLimit + FundingRatePageLimit - 1) / FundingRatePageLimit) + 5);
+                var forwardPages = 0;
+
+                while (byTime.Count < clampedLimit && forwardPages < maxForwardPages)
+                {
+                    var targetEndMs = oldestFetchedMs;
+                    var intervalMs = InferOldestFundingIntervalMs(byTime);
+                    var remaining = clampedLimit - byTime.Count;
+                    var lookbackMs = (long)remaining * intervalMs + (intervalMs / 2);
+                    var waveStartMs = Math.Max(0L, targetEndMs - lookbackMs);
+                    if (waveStartMs >= targetEndMs)
+                    {
+                        break;
+                    }
+
+                    var cursorStartTimeMs = waveStartMs;
+                    var bridged = false;
+                    var waveMinMs = oldestFetchedMs;
+
+                    while (forwardPages < maxForwardPages)
+                    {
+                        forwardPages++;
+                        if (!TryFetchFundingRatePage(futuresApiPrefix, escapedSymbol, brokerageSymbol, FundingRatePageLimit, cursorStartTimeMs, out var page, out var rawCount) ||
+                            page.Count == 0)
+                        {
+                            break;
+                        }
+
+                        var maxPageTimeMs = long.MinValue;
+                        foreach (var entry in page)
+                        {
+                            byTime[entry.FundingTimeMs] = entry.Record;
+                            if (entry.FundingTimeMs > maxPageTimeMs)
+                            {
+                                maxPageTimeMs = entry.FundingTimeMs;
+                            }
+                            if (entry.FundingTimeMs < waveMinMs)
+                            {
+                                waveMinMs = entry.FundingTimeMs;
+                            }
+                        }
+
+                        if (maxPageTimeMs >= targetEndMs)
+                        {
+                            bridged = true;
+                            break;
+                        }
+
+                        if (rawCount < FundingRatePageLimit || maxPageTimeMs < cursorStartTimeMs)
+                        {
+                            break;
+                        }
+
+                        cursorStartTimeMs = maxPageTimeMs + 1;
+                    }
+
+                    if (!bridged || waveStartMs == 0L || waveMinMs >= oldestFetchedMs)
+                    {
+                        break;
+                    }
+
+                    oldestFetchedMs = waveMinMs;
+                }
+            }
+
+            // Binance /fapi/v1/fundingRate returns ascending (oldest first); IFundingRateHistoryProvider requires newest first.
+            var records = new List<FundingRateRecord>(byTime.Values);
+            records.Sort((a, b) => b.SettlementTimeUtc.CompareTo(a.SettlementTimeUtc));
+            if (records.Count > clampedLimit)
+            {
+                records.RemoveRange(clampedLimit, records.Count - clampedLimit);
+            }
+
+            return records;
+        }
+
+        private bool TryFetchFundingRatePage(
+            string futuresApiPrefix,
+            string escapedSymbol,
+            string brokerageSymbol,
+            int pageLimit,
+            long? startTimeMs,
+            out List<(long FundingTimeMs, FundingRateRecord Record)> parsed,
+            out int rawCount)
+        {
+            parsed = null;
+            rawCount = 0;
+
+            var safeLimit = Math.Clamp(pageLimit, FundingRateMinLimit, FundingRatePageLimit);
+            var endpoint = startTimeMs.HasValue
+                ? $"{futuresApiPrefix}/fundingRate?symbol={escapedSymbol}&startTime={startTimeMs.Value}&limit={safeLimit}"
+                : $"{futuresApiPrefix}/fundingRate?symbol={escapedSymbol}&limit={safeLimit}";
 
             try
             {
@@ -55,11 +177,12 @@ namespace QuantConnect.Brokerages.Binance
                 {
                     Log.Error($"{GetType().Name}.GetFundingRateHistory({brokerageSymbol}): request failed: " +
                               $"[{(int?)response?.StatusCode}] {response?.StatusDescription} {response?.ErrorMessage}");
-                    return new List<FundingRateRecord>();
+                    return false;
                 }
 
                 var array = JArray.Parse(response.Content);
-                var records = new List<FundingRateRecord>(array.Count);
+                rawCount = array.Count;
+                var page = new List<(long FundingTimeMs, FundingRateRecord Record)>(array.Count);
                 foreach (var item in array)
                 {
                     if (item is not JObject obj)
@@ -75,22 +198,52 @@ namespace QuantConnect.Brokerages.Binance
                         continue;
                     }
 
-                    records.Add(new FundingRateRecord
+                    page.Add((fundingTimeMs, new FundingRateRecord
                     {
                         Rate = fundingRate,
                         SettlementTimeUtc = DateTimeOffset.FromUnixTimeMilliseconds(fundingTimeMs).UtcDateTime
-                    });
+                    }));
                 }
 
-                // Binance /fapi/v1/fundingRate returns ascending (oldest first); IFundingRateHistoryProvider requires newest first.
-                records.Sort((a, b) => b.SettlementTimeUtc.CompareTo(a.SettlementTimeUtc));
-                return records;
+                parsed = page;
+                return true;
             }
             catch (Exception ex)
             {
                 Log.Error($"{GetType().Name}.GetFundingRateHistory({brokerageSymbol}): {ex.Message}");
-                return new List<FundingRateRecord>();
+                return false;
             }
+        }
+
+        private static long InferOldestFundingIntervalMs(Dictionary<long, FundingRateRecord> byTime)
+        {
+            if (byTime.Count < 2)
+            {
+                return EightHoursMilliseconds;
+            }
+
+            var times = new List<long>(byTime.Keys);
+            times.Sort();
+
+            var sampleCount = Math.Min(times.Count, IntervalInferenceWindowSize);
+            var deltas = new List<long>(sampleCount - 1);
+            for (var i = 1; i < sampleCount; i++)
+            {
+                var delta = times[i] - times[i - 1];
+                if (delta > 0)
+                {
+                    deltas.Add(delta);
+                }
+            }
+
+            if (deltas.Count == 0)
+            {
+                return EightHoursMilliseconds;
+            }
+
+            deltas.Sort();
+            var median = deltas[deltas.Count / 2];
+            return Math.Clamp(median, OneHourMilliseconds, EightHoursMilliseconds);
         }
 
         /// <summary>
