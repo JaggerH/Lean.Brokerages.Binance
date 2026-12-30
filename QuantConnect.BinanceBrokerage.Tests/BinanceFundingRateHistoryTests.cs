@@ -15,6 +15,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using NUnit.Framework;
@@ -189,7 +190,7 @@ namespace QuantConnect.Tests.Brokerages.Binance
             Assert.AreEqual(DateTimeOffset.FromUnixTimeMilliseconds(shortHistory[^1].TimeMs).UtcDateTime, shortRecords[0].SettlementTimeUtc);
             Assert.AreEqual(DateTimeOffset.FromUnixTimeMilliseconds(shortHistory[0].TimeMs).UtcDateTime, shortRecords[^1].SettlementTimeUtc);
 
-            // Case 3: mid-age symbol with 150 records when caller asks for 384 -> terminates cleanly at listing start
+            // Case 3: mid-age symbol with 150 records when caller asks for 384 -> bridges and stops WITHOUT redundant Wave 2
             var midHistory = new List<(long TimeMs, decimal Rate)>(150);
             for (var i = 0; i < 150; i++)
             {
@@ -201,10 +202,34 @@ namespace QuantConnect.Tests.Brokerages.Binance
             var midRecords = midClient.GetFundingRateHistory("MIDUSDT", 384);
 
             AssertAllRequestsRespectMainnetWaf(midClient.BaseUrl, midClient.CapturedRequests);
-            Assert.LessOrEqual(midClient.CapturedRequests.Count, 4);
+            Assert.AreEqual(2, midClient.CapturedRequests.Count, "must not fire a redundant Wave 2 once listing start is confirmed");
             Assert.AreEqual(150, midRecords.Count);
             Assert.AreEqual(DateTimeOffset.FromUnixTimeMilliseconds(midHistory[^1].TimeMs).UtcDateTime, midRecords[0].SettlementTimeUtc);
             Assert.AreEqual(DateTimeOffset.FromUnixTimeMilliseconds(midHistory[0].TimeMs).UtcDateTime, midRecords[^1].SettlementTimeUtc);
+        }
+
+        [Test]
+        public void GetFundingRateHistory_Limit2000AgainstDeepHistory_CapsReturnedCountAt1000()
+        {
+            const int totalRecords = 1200;
+            var startMs = ToMs(new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            const long eightHoursMs = 8L * 3_600_000L;
+            var history = new List<(long TimeMs, decimal Rate)>(totalRecords);
+            for (var i = 0; i < totalRecords; i++)
+            {
+                history.Add((startMs + i * eightHoursMs, (i + 1) * 0.000001m));
+            }
+
+            var productionUri = new Uri(ProductionFuturesUrl);
+            var client = new StubFuturesRestApiClient(ProductionFuturesUrl, req =>
+                SimulateMainnetFundingRateEndpoint(productionUri, req, history));
+
+            var records = client.GetFundingRateHistory("BTCUSDT", 2000);
+
+            AssertAllRequestsRespectMainnetWaf(client.BaseUrl, client.CapturedRequests);
+            Assert.AreEqual(1000, records.Count);
+            Assert.AreEqual(DateTimeOffset.FromUnixTimeMilliseconds(history[^1].TimeMs).UtcDateTime, records[0].SettlementTimeUtc);
+            Assert.AreEqual(DateTimeOffset.FromUnixTimeMilliseconds(history[^1000].TimeMs).UtcDateTime, records[^1].SettlementTimeUtc);
         }
 
         [Test]
@@ -219,7 +244,7 @@ namespace QuantConnect.Tests.Brokerages.Binance
             }
             var latest100Json = SerializeFundingRateRecords(latest100);
 
-            // Case A: non-advancing duplicate timestamp on follow-up pages
+            // Case A: non-advancing duplicate timestamp on follow-up pages -> unbridged wave MUST be discarded (zero holes)
             var stuckTimeMs = startMs + 10 * eightHoursMs;
             var stuckPage = new List<(long TimeMs, decimal Rate)>(100);
             for (var i = 0; i < 100; i++)
@@ -238,9 +263,9 @@ namespace QuantConnect.Tests.Brokerages.Binance
 
             AssertAllRequestsRespectMainnetWaf(stuckClient.BaseUrl, stuckClient.CapturedRequests);
             Assert.LessOrEqual(stuckClient.CapturedRequests.Count, 3, "non-advancing page must terminate immediately");
-            Assert.AreEqual(101, stuckRecords.Count, "100 latest + 1 deduplicated stuck timestamp");
+            Assert.AreEqual(100, stuckRecords.Count, "unbridged stagnant wave must be discarded so no gapped records are spliced in");
             Assert.AreEqual(DateTimeOffset.FromUnixTimeMilliseconds(latest100[^1].TimeMs).UtcDateTime, stuckRecords[0].SettlementTimeUtc);
-            Assert.AreEqual(DateTimeOffset.FromUnixTimeMilliseconds(stuckTimeMs).UtcDateTime, stuckRecords[^1].SettlementTimeUtc);
+            Assert.AreEqual(DateTimeOffset.FromUnixTimeMilliseconds(latest100[0].TimeMs).UtcDateTime, stuckRecords[^1].SettlementTimeUtc);
 
             // Case B: transient empty page on Page 2
             var emptyCall = 0;
@@ -317,6 +342,190 @@ namespace QuantConnect.Tests.Brokerages.Binance
                     Assert.Less(records[i].SettlementTimeUtc, records[i - 1].SettlementTimeUtc);
                 }
             }
+        }
+
+        [TestCase(1000, 100, 100)]
+        [TestCase(1200, 0, 100)]
+        public void GetFundingRateHistory_IntervalRelaxation_1hTo4hTo8h_ReanchorsAndBridgesWithoutGaps(
+            int oneHourCount, int fourHourCount, int eightHourCount)
+        {
+            const int requestedLimit = 384;
+            var history = new List<(long TimeMs, decimal Rate)>(oneHourCount + fourHourCount + eightHourCount);
+            var cursorMs = ToMs(new DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+
+            for (var i = 0; i < oneHourCount; i++)
+            {
+                history.Add((cursorMs + (i % 3), (history.Count + 1) * 0.000001m));
+                cursorMs += 1L * 3_600_000L;
+            }
+            for (var i = 0; i < fourHourCount; i++)
+            {
+                history.Add((cursorMs + (i % 3), (history.Count + 1) * 0.000001m));
+                cursorMs += 4L * 3_600_000L;
+            }
+            for (var i = 0; i < eightHourCount; i++)
+            {
+                history.Add((cursorMs + (i % 3), (history.Count + 1) * 0.000001m));
+                cursorMs += 8L * 3_600_000L;
+            }
+
+            var productionUri = new Uri(ProductionFuturesUrl);
+            var client = new StubFuturesRestApiClient(ProductionFuturesUrl, req =>
+                SimulateMainnetFundingRateEndpoint(productionUri, req, history));
+            using var brokerage = new StubFuturesBrokerage(client);
+
+            var records = brokerage.GetFundingRateHistory(BtcPerp, requestedLimit);
+
+            AssertAllRequestsRespectMainnetWaf(client.BaseUrl, client.CapturedRequests);
+            Assert.AreEqual(requestedLimit, records.Count);
+            for (var i = 0; i < requestedLimit; i++)
+            {
+                var expected = history[history.Count - 1 - i];
+                Assert.AreEqual(DateTimeOffset.FromUnixTimeMilliseconds(expected.TimeMs).UtcDateTime, records[i].SettlementTimeUtc,
+                    $"mismatch at index {i}");
+                Assert.AreEqual(expected.Rate, records[i].Rate, $"rate mismatch at index {i}");
+                if (i > 0)
+                {
+                    Assert.Less(records[i].SettlementTimeUtc, records[i - 1].SettlementTimeUtc);
+                }
+            }
+        }
+
+        [TestCase(200, 378, 384)]
+        [TestCase(200, 100, 105)]
+        public void GetFundingRateHistory_IntervalTightening_8hTo1hWithSmallRemaining_CrossesRegimeBoundary(
+            int eightHourCount, int oneHourCount, int requestedLimit)
+        {
+            var history = new List<(long TimeMs, decimal Rate)>(eightHourCount + oneHourCount);
+            var cursorMs = ToMs(new DateTime(2025, 6, 1, 0, 0, 0, DateTimeKind.Utc));
+
+            for (var i = 0; i < eightHourCount; i++)
+            {
+                history.Add((cursorMs + (i % 3), (history.Count + 1) * 0.000001m));
+                cursorMs += 8L * 3_600_000L;
+            }
+            for (var i = 0; i < oneHourCount; i++)
+            {
+                history.Add((cursorMs + (i % 3), (history.Count + 1) * 0.000001m));
+                cursorMs += 1L * 3_600_000L;
+            }
+
+            var productionUri = new Uri(ProductionFuturesUrl);
+            var client = new StubFuturesRestApiClient(ProductionFuturesUrl, req =>
+                SimulateMainnetFundingRateEndpoint(productionUri, req, history));
+            using var brokerage = new StubFuturesBrokerage(client);
+
+            var records = brokerage.GetFundingRateHistory(BtcPerp, requestedLimit);
+
+            AssertAllRequestsRespectMainnetWaf(client.BaseUrl, client.CapturedRequests);
+            Assert.AreEqual(requestedLimit, records.Count);
+            for (var i = 0; i < requestedLimit; i++)
+            {
+                var expected = history[history.Count - 1 - i];
+                Assert.AreEqual(DateTimeOffset.FromUnixTimeMilliseconds(expected.TimeMs).UtcDateTime, records[i].SettlementTimeUtc,
+                    $"mismatch at index {i}");
+                Assert.AreEqual(expected.Rate, records[i].Rate, $"rate mismatch at index {i}");
+            }
+        }
+
+        [TestCase(HttpStatusCode.InternalServerError, false)]
+        [TestCase(HttpStatusCode.TooManyRequests, false)]
+        [TestCase(HttpStatusCode.OK, true)]
+        public void GetFundingRateHistory_MidPaginationTransportOrHttpFailure_ReturnsEmptyListWithoutGaps(
+            HttpStatusCode failureStatus, bool throwException)
+        {
+            var startMs = ToMs(new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            const long eightHoursMs = 8L * 3_600_000L;
+            var history = new List<(long TimeMs, decimal Rate)>(500);
+            for (var i = 0; i < 500; i++)
+            {
+                history.Add((startMs + i * eightHoursMs, (i + 1) * 0.000001m));
+            }
+
+            var productionUri = new Uri(ProductionFuturesUrl);
+            var callCount = 0;
+            var client = new StubFuturesRestApiClient(ProductionFuturesUrl, req =>
+            {
+                callCount++;
+                // Fail on Wave 1 Page 2 (3rd overall HTTP call) so Wave 1 Page 1 already staged records
+                if (callCount == 3)
+                {
+                    if (throwException)
+                    {
+                        throw new TimeoutException("mid-pagination timeout");
+                    }
+
+                    return Error(failureStatus, "mid-pagination error");
+                }
+
+                return SimulateMainnetFundingRateEndpoint(productionUri, req, history);
+            });
+
+            var records = client.GetFundingRateHistory("BTCUSDT", 384);
+
+            AssertAllRequestsRespectMainnetWaf(client.BaseUrl, client.CapturedRequests);
+            Assert.AreEqual(3, client.CapturedRequests.Count);
+            Assert.IsEmpty(records, "IFundingRateHistoryProvider must return empty list on transport/HTTP failure");
+        }
+
+        [Test]
+        public void GetFundingRateHistory_OutOfRangeFundingTime_SkipsBadItemAndPreservesValidRows()
+        {
+            const long t1 = 1700006400000L;
+            const long t2 = 1700035200000L;
+            var json = "[" +
+                       $"{{\"symbol\":\"BTCUSDT\",\"fundingTime\":{t1},\"fundingRate\":\"0.00010000\"}}," +
+                       "{\"symbol\":\"BTCUSDT\",\"fundingTime\":999999999999999999,\"fundingRate\":\"0.00050000\"}," +
+                       "{\"symbol\":\"BTCUSDT\",\"fundingTime\":-1,\"fundingRate\":\"0.00050000\"}," +
+                       $"{{\"symbol\":\"BTCUSDT\",\"fundingTime\":{t2},\"fundingRate\":\"0.00020000\"}}" +
+                       "]";
+
+            var client = new StubFuturesRestApiClient(ProductionFuturesUrl, _ => Ok(json));
+            var records = client.GetFundingRateHistory("BTCUSDT", 100);
+
+            Assert.AreEqual(2, records.Count);
+            Assert.AreEqual(DateTimeOffset.FromUnixTimeMilliseconds(t2).UtcDateTime, records[0].SettlementTimeUtc);
+            Assert.AreEqual(0.00020000m, records[0].Rate);
+            Assert.AreEqual(DateTimeOffset.FromUnixTimeMilliseconds(t1).UtcDateTime, records[1].SettlementTimeUtc);
+            Assert.AreEqual(0.00010000m, records[1].Rate);
+        }
+
+        [Test]
+        public void GetFundingRateHistory_UsesDedicatedProcessWideRateGateOnEveryPage()
+        {
+            // Verify default FundingHistoryRateGate is non-null and shared process-wide across client instances
+            using var futuresClient = new BinanceFuturesRestApiClient(
+                new SymbolPropertiesDatabaseSymbolMapper(Market.Binance), null, "key", "secret", ProductionFuturesUrl, null);
+            using var pmClient = new BinancePortfolioMarginRestApiClient(
+                new SymbolPropertiesDatabaseSymbolMapper(Market.Binance), null, "key", "secret", PapiUrl, SpotUrl, ProductionFuturesUrl, null);
+
+            Assert.IsNotNull(futuresClient.FundingHistoryRateGate);
+            Assert.AreSame(futuresClient.FundingHistoryRateGate, pmClient.FundingHistoryRateGate,
+                "funding-rate rate gate must be shared process-wide across brokerage clients");
+
+            // Verify every paginated /fundingRate call waits on FundingHistoryRateGate (4 pages * >= 60ms spacing >= 150ms)
+            var startMs = ToMs(new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            const long eightHoursMs = 8L * 3_600_000L;
+            var history = new List<(long TimeMs, decimal Rate)>(500);
+            for (var i = 0; i < 500; i++)
+            {
+                history.Add((startMs + i * eightHoursMs, (i + 1) * 0.000001m));
+            }
+
+            var productionUri = new Uri(ProductionFuturesUrl);
+            var client = new StubFuturesRestApiClient(ProductionFuturesUrl, req =>
+                SimulateMainnetFundingRateEndpoint(productionUri, req, history));
+            using var gate = new RateGate(1, TimeSpan.FromMilliseconds(60));
+            client.FundingHistoryRateGate = gate;
+
+            var sw = Stopwatch.StartNew();
+            var records = client.GetFundingRateHistory("BTCUSDT", 384);
+            sw.Stop();
+
+            Assert.AreEqual(384, records.Count);
+            Assert.AreEqual(4, client.CapturedRequests.Count);
+            Assert.GreaterOrEqual(sw.ElapsedMilliseconds, 150,
+                $"expected 4 paginated calls through 60ms RateGate to take >= 150ms, elapsed={sw.ElapsedMilliseconds}ms");
         }
 
         [Test]
@@ -717,6 +926,7 @@ namespace QuantConnect.Tests.Brokerages.Binance
                 : base(new SymbolPropertiesDatabaseSymbolMapper(Market.Binance), null, "key", "secret", restApiUrl, null)
             {
                 _handler = handler;
+                FundingHistoryRateGate = null;
             }
 
             protected override IRestResponse ExecuteRestRequest(IRestRequest request)
@@ -748,6 +958,7 @@ namespace QuantConnect.Tests.Brokerages.Binance
                 : base(new SymbolPropertiesDatabaseSymbolMapper(Market.Binance), null, "key", "secret", papiUrl, spotApiUrl, futuresApiUrl, null)
             {
                 _handler = handler;
+                FundingHistoryRateGate = null;
             }
 
             protected override IRestResponse ExecuteRestRequest(IRestRequest request)

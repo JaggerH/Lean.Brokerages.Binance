@@ -21,6 +21,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using QuantConnect.Interfaces;
 using QuantConnect.Logging;
+using QuantConnect.Util;
 using RestSharp;
 
 namespace QuantConnect.Brokerages.Binance
@@ -32,11 +33,24 @@ namespace QuantConnect.Brokerages.Binance
         private const int FundingRatePageLimit = 100;
         private const long OneHourMilliseconds = 3_600_000L;
         private const long EightHoursMilliseconds = 8L * OneHourMilliseconds;
+        private const long MinWaveLookbackMilliseconds = EightHoursMilliseconds + OneHourMilliseconds;
+        private const long MaxUnixTimeMilliseconds = 253_402_300_799_999L;
         private const int FundingHistoryMaxPagesCap = 15;
-        private const int IntervalInferenceWindowSize = 25;
+        private const int IntervalInferenceWindowSize = 5;
+        private const int MaxWaveReanchors = 3;
         private const int PremiumKlinePageLimit = 1500;
         private const long OneMinuteMilliseconds = 60_000L;
         private const int PremiumHistoryMaxPages = 500;
+
+        // Binance enforces a separate 500 req / 5 min / IP limit on /fapi/v1/fundingRate
+        // (shared with /fapi/v1/fundingInfo). 1 req / 720 ms (~416 req / 5 min) leaves safe headroom.
+        private static readonly RateGate DefaultFundingHistoryRateGate = new RateGate(1, TimeSpan.FromMilliseconds(720));
+
+        /// <summary>
+        /// Dedicated process-wide rate limiter for Binance <c>/fapi/v1/fundingRate</c>.
+        /// Internal setter allows unit tests to inject a fast or observable gate.
+        /// </summary>
+        internal RateGate FundingHistoryRateGate { get; set; } = DefaultFundingHistoryRateGate;
 
         /// <summary>
         /// Fetches settled funding rate history from the public futures endpoint
@@ -76,7 +90,7 @@ namespace QuantConnect.Brokerages.Binance
             {
                 var maxForwardPages = Math.Min(
                     FundingHistoryMaxPagesCap,
-                    ((clampedLimit + FundingRatePageLimit - 1) / FundingRatePageLimit) + 5);
+                    ((clampedLimit + FundingRatePageLimit - 1) / FundingRatePageLimit) + 6);
                 var forwardPages = 0;
 
                 while (byTime.Count < clampedLimit && forwardPages < maxForwardPages)
@@ -84,7 +98,7 @@ namespace QuantConnect.Brokerages.Binance
                     var targetEndMs = oldestFetchedMs;
                     var intervalMs = InferOldestFundingIntervalMs(byTime);
                     var remaining = clampedLimit - byTime.Count;
-                    var lookbackMs = (long)remaining * intervalMs + (intervalMs / 2);
+                    var lookbackMs = Math.Max(MinWaveLookbackMilliseconds, (long)remaining * intervalMs + (intervalMs / 2));
                     var waveStartMs = Math.Max(0L, targetEndMs - lookbackMs);
                     if (waveStartMs >= targetEndMs)
                     {
@@ -93,25 +107,84 @@ namespace QuantConnect.Brokerages.Binance
 
                     var cursorStartTimeMs = waveStartMs;
                     var bridged = false;
+                    var reanchored = false;
+                    var reanchorCount = 0;
+                    var isWaveFirstPage = true;
                     var waveMinMs = oldestFetchedMs;
+                    var waveBuffer = new Dictionary<long, FundingRateRecord>();
 
                     while (forwardPages < maxForwardPages)
                     {
                         forwardPages++;
-                        if (!TryFetchFundingRatePage(futuresApiPrefix, escapedSymbol, brokerageSymbol, FundingRatePageLimit, cursorStartTimeMs, out var page, out var rawCount) ||
-                            page.Count == 0)
+                        if (!TryFetchFundingRatePage(futuresApiPrefix, escapedSymbol, brokerageSymbol, FundingRatePageLimit, cursorStartTimeMs, out var page, out var rawCount))
+                        {
+                            // Transport/HTTP/JSON failure: honor IFundingRateHistoryProvider ("Empty list on failure")
+                            // so callers retry instead of locking in truncated or gapped history.
+                            return new List<FundingRateRecord>();
+                        }
+
+                        if (page.Count == 0)
                         {
                             break;
                         }
 
+                        var minPageTimeMs = long.MaxValue;
                         var maxPageTimeMs = long.MinValue;
                         foreach (var entry in page)
                         {
-                            byTime[entry.FundingTimeMs] = entry.Record;
+                            if (entry.FundingTimeMs < minPageTimeMs)
+                            {
+                                minPageTimeMs = entry.FundingTimeMs;
+                            }
                             if (entry.FundingTimeMs > maxPageTimeMs)
                             {
                                 maxPageTimeMs = entry.FundingTimeMs;
                             }
+                        }
+
+                        // Dynamic overshoot re-anchoring (e.g. 1h -> 4h -> 8h interval relaxation):
+                        // if the first probe page of a wave reveals much denser historical settlements
+                        // than inferred from targetEndMs, discard the ancient probe and re-anchor closer.
+                        if (isWaveFirstPage &&
+                            rawCount >= FundingRatePageLimit &&
+                            maxPageTimeMs < targetEndMs &&
+                            reanchorCount < MaxWaveReanchors)
+                        {
+                            var observedSpanMs = maxPageTimeMs - minPageTimeMs;
+                            if (observedSpanMs > 0 && page.Count > 1)
+                            {
+                                var gapToTargetMs = targetEndMs - maxPageTimeMs;
+                                var projectedAdditionalPages = (gapToTargetMs + observedSpanMs - 1) / observedSpanMs;
+                                var remainingBudget = maxForwardPages - forwardPages;
+                                var idealAdditionalPages = ((remaining + FundingRatePageLimit - 1) / FundingRatePageLimit) + 1;
+                                if (projectedAdditionalPages > remainingBudget || projectedAdditionalPages > idealAdditionalPages)
+                                {
+                                    var observedIntervalMs = Math.Clamp(
+                                        observedSpanMs / (page.Count - 1),
+                                        OneHourMilliseconds,
+                                        EightHoursMilliseconds);
+                                    var reanchorLookbackMs = Math.Max(
+                                        MinWaveLookbackMilliseconds,
+                                        (long)remaining * observedIntervalMs + observedIntervalMs);
+                                    var reanchorStartMs = Math.Max(0L, targetEndMs - reanchorLookbackMs);
+                                    if (reanchorStartMs > maxPageTimeMs && reanchorStartMs < targetEndMs)
+                                    {
+                                        waveBuffer.Clear();
+                                        waveStartMs = reanchorStartMs;
+                                        cursorStartTimeMs = reanchorStartMs;
+                                        waveMinMs = oldestFetchedMs;
+                                        reanchored = true;
+                                        reanchorCount++;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+
+                        isWaveFirstPage = false;
+                        foreach (var entry in page)
+                        {
+                            waveBuffer[entry.FundingTimeMs] = entry.Record;
                             if (entry.FundingTimeMs < waveMinMs)
                             {
                                 waveMinMs = entry.FundingTimeMs;
@@ -132,7 +205,25 @@ namespace QuantConnect.Brokerages.Binance
                         cursorStartTimeMs = maxPageTimeMs + 1;
                     }
 
-                    if (!bridged || waveStartMs == 0L || waveMinMs >= oldestFetchedMs)
+                    if (!bridged)
+                    {
+                        // Discard unbridged waveBuffer so byTime never develops internal holes.
+                        break;
+                    }
+
+                    foreach (var kvp in waveBuffer)
+                    {
+                        byTime[kvp.Key] = kvp.Value;
+                    }
+
+                    if (waveStartMs == 0L || waveMinMs >= oldestFetchedMs)
+                    {
+                        break;
+                    }
+
+                    // If we did not discard earlier history via re-anchor and Binance returned no
+                    // settlements in a >= 9h window before waveMinMs, we hit the symbol's listing start.
+                    if (!reanchored && waveMinMs - waveStartMs >= MinWaveLookbackMilliseconds)
                     {
                         break;
                     }
@@ -171,6 +262,7 @@ namespace QuantConnect.Brokerages.Binance
 
             try
             {
+                FundingHistoryRateGate?.WaitToProceed();
                 var request = new RestRequest(endpoint, Method.GET);
                 var response = ExecuteRestRequest(request);
                 if (response == null || response.StatusCode != HttpStatusCode.OK || string.IsNullOrWhiteSpace(response.Content))
@@ -192,6 +284,7 @@ namespace QuantConnect.Brokerages.Binance
                     }
 
                     if (!TryParseLong(obj["fundingTime"], out var fundingTimeMs) ||
+                        fundingTimeMs < 0 || fundingTimeMs > MaxUnixTimeMilliseconds ||
                         !TryParseDecimal(obj["fundingRate"], out var fundingRate))
                     {
                         Log.Error($"{GetType().Name}.GetFundingRateHistory({brokerageSymbol}): failed to parse entry: {obj.ToString(Formatting.None)}");
