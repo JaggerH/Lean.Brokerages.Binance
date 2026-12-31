@@ -419,7 +419,10 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
         [TestCase("wss://fstream.binance.com/private/ws", "market", "wss://fstream.binance.com/market/ws")]
         [TestCase("wss://fstream.binance.com/private/ws", "public", "wss://fstream.binance.com/public/ws")]
+        [TestCase("wss://fstream.binance.com/private/ws/", "market", "wss://fstream.binance.com/market/ws")]
         [TestCase("wss://fstream.binancefuture.com/private/ws", "market", "wss://fstream.binancefuture.com/market/ws")]
+        [TestCase("wss://fstream.binance.com", "market", "wss://fstream.binance.com/market/ws")]
+        [TestCase("wss://fstream.binance.com/", "public", "wss://fstream.binance.com/public/ws")]
         [TestCase("wss://fstream.binance.com/ws", "market", "wss://fstream.binance.com/market/ws")]
         [TestCase("wss://fstream.binance.com/ws/", "market", "wss://fstream.binance.com/market/ws")]
         [TestCase("wss://fstream.binance.com/ws", "public", "wss://fstream.binance.com/public/ws")]
@@ -427,11 +430,27 @@ namespace QuantConnect.Brokerages.Binance.Tests
         [TestCase("wss://fstream.binance.com/market/ws", "market", "wss://fstream.binance.com/market/ws")]
         [TestCase("wss://fstream.binance.com/public/ws", "market", "wss://fstream.binance.com/market/ws")]
         [TestCase("wss://fstream.binance.com/market/ws", "public", "wss://fstream.binance.com/public/ws")]
+        [TestCase("wss://stream.binancefuture.com/ws", "market", "wss://stream.binancefuture.com/market/ws")]
+        [TestCase("wss://stream.binancefuture.com/ws", "public", "wss://stream.binancefuture.com/public/ws")]
+        [TestCase("wss://demo-fstream.binance.com/ws", "market", "wss://demo-fstream.binance.com/market/ws")]
+        [TestCase("wss://dstream.binance.com/ws", "market", "wss://dstream.binance.com/ws")]
+        [TestCase("wss://dstream.binancefuture.com/ws", "market", "wss://dstream.binancefuture.com/ws")]
+        [TestCase("wss://stream.binance.com:9443/ws", "market", "wss://stream.binance.com:9443/ws")]
+        [TestCase("wss://proxy.local:8443/binance/private/ws/", "market", "wss://proxy.local:8443/binance/market/ws")]
+        [TestCase("wss://proxy.local:8443/binance/private/stream/?foo=bar", "market", "wss://proxy.local:8443/binance/market/stream?foo=bar")]
+        [TestCase("wss://localhost:9443/ws?tag=/private/x", "market", "wss://localhost:9443/ws?tag=/private/x")]
         [TestCase("", "market", "")]
         [TestCase("wss://localhost:9443/ws", "market", "wss://localhost:9443/ws")]
         public void NormalizeFuturesMarketDataWsUrl_RoutesUsdmStreamsToCorrectCategory(string input, string category, string expected)
         {
             Assert.AreEqual(expected, BinanceBrokerage.NormalizeFuturesMarketDataWsUrl(input, category));
+        }
+
+        [TestCase("wss://stream.binancefuture.com/ws")]
+        [TestCase("wss://demo-fstream.binance.com/ws")]
+        public void NormalizeSpotMarketDataWsUrl_LeavesUsdmFuturesTestnetAndDemoHostsUnchanged(string input)
+        {
+            Assert.AreEqual(input, BinanceBrokerage.NormalizeSpotMarketDataWsUrl(input));
         }
 
         [Test]

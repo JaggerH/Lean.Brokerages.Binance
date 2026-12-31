@@ -1913,12 +1913,25 @@ namespace QuantConnect.Brokerages.Binance
                 : new BinanceGlobalSpotRestApiClient(symbolMapper, securityProvider, apiKey, apiSecret, restApiUrl, rateGate);
         }
 
+        private static bool IsUsdmFuturesWebSocketHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host))
+            {
+                return false;
+            }
+
+            return host.StartsWith("fstream.", StringComparison.OrdinalIgnoreCase) ||
+                host.StartsWith("demo-fstream.", StringComparison.OrdinalIgnoreCase) ||
+                host.Equals("stream.binancefuture.com", StringComparison.OrdinalIgnoreCase);
+        }
+
         /// <summary>
         /// Normalizes a Binance Spot market-data WebSocket URL from raw stream (<c>/ws</c>) to combined
         /// stream (<c>/stream</c>) so Spot partial depth payloads carry their <c>"stream"</c> wrapper
         /// (Spot <c>@depth20@100ms</c> omits <c>"s"</c> in the raw payload).
         /// Leaves <c>/stream</c>, non-root paths (<c>/pm/ws</c>, <c>/private/ws</c>, <c>/public/ws</c>,
-        /// <c>/market/ws</c>), and futures hosts (<c>fstream.*</c>, <c>dstream.*</c>) unchanged.
+        /// <c>/market/ws</c>), and futures hosts (<c>fstream.*</c>, <c>demo-fstream.*</c>,
+        /// <c>stream.binancefuture.com</c>, <c>dstream.*</c>) unchanged.
         /// </summary>
         internal static string NormalizeSpotMarketDataWsUrl(string url)
         {
@@ -1932,7 +1945,7 @@ namespace QuantConnect.Brokerages.Binance
                 return url;
             }
 
-            if (uri.Host.StartsWith("fstream.", StringComparison.OrdinalIgnoreCase) ||
+            if (IsUsdmFuturesWebSocketHost(uri.Host) ||
                 uri.Host.StartsWith("dstream.", StringComparison.OrdinalIgnoreCase))
             {
                 return url;
@@ -1957,9 +1970,10 @@ namespace QuantConnect.Brokerages.Binance
         /// Normalizes a Binance USD-M Futures WebSocket URL to the required split stream category
         /// (<c>market</c> for <c>aggTrade</c>/<c>markPrice</c>, <c>public</c> for <c>bookTicker</c>/<c>depth</c>).
         /// Binance USD-M Futures silently drops <c>aggTrade</c> and <c>markPrice</c> on the legacy root
-        /// <c>/ws</c> endpoint, so <c>fstream.*</c> paths (<c>/ws</c>, <c>/stream</c>, <c>/private/ws</c>,
-        /// <c>/public/ws</c>, <c>/market/ws</c>) are rewritten to <c>/{streamCategory}/ws</c> (or <c>/stream</c>).
-        /// Non-<c>fstream.*</c> URLs without <c>/private/</c> are returned unchanged.
+        /// <c>/ws</c> endpoint, so USD-M Futures host paths (<c></c>, <c>/ws</c>, <c>/stream</c>,
+        /// <c>/private/ws</c>, <c>/public/ws</c>, <c>/market/ws</c>) and <c>/private/ws</c> / <c>/private/stream</c>
+        /// path suffixes are rewritten to <c>/{streamCategory}/ws</c> (or <c>/stream</c>) with query preserved
+        /// and trailing slashes stripped.
         /// </summary>
         internal static string NormalizeFuturesMarketDataWsUrl(string url, string streamCategory)
         {
@@ -1974,20 +1988,32 @@ namespace QuantConnect.Brokerages.Binance
             }
 
             var category = streamCategory.Trim('/');
-            if (url.Contains("/private/", StringComparison.OrdinalIgnoreCase))
-            {
-                var idx = url.IndexOf("/private/", StringComparison.OrdinalIgnoreCase);
-                return $"{url.Substring(0, idx)}/{category}/{url.Substring(idx + "/private/".Length)}";
-            }
-
-            if (!uri.Host.StartsWith("fstream.", StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrEmpty(category))
             {
                 return url;
             }
 
             var path = uri.AbsolutePath.TrimEnd('/');
+            if (path.EndsWith("/private/ws", StringComparison.OrdinalIgnoreCase))
+            {
+                var prefix = path.Substring(0, path.Length - "/private/ws".Length);
+                return $"{uri.GetLeftPart(UriPartial.Authority)}{prefix}/{category}/ws{uri.Query}";
+            }
+
+            if (path.EndsWith("/private/stream", StringComparison.OrdinalIgnoreCase))
+            {
+                var prefix = path.Substring(0, path.Length - "/private/stream".Length);
+                return $"{uri.GetLeftPart(UriPartial.Authority)}{prefix}/{category}/stream{uri.Query}";
+            }
+
+            if (!IsUsdmFuturesWebSocketHost(uri.Host))
+            {
+                return url;
+            }
+
             string suffix;
-            if (string.Equals(path, "/ws", StringComparison.OrdinalIgnoreCase) ||
+            if (string.IsNullOrEmpty(path) ||
+                string.Equals(path, "/ws", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(path, "/market/ws", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(path, "/public/ws", StringComparison.OrdinalIgnoreCase))
             {
