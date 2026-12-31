@@ -274,16 +274,16 @@ namespace QuantConnect.Brokerages.Binance
             Func<SecurityType, Action<WebSocketMessage>> onDataMessageFor)
         {
             // dataWsUrl is the private user-data stream; derive sibling
-            // market (aggTrade) and public (bookTicker + depth20@100ms) stream URLs.
+            // market (aggTrade + markPrice) and public (bookTicker + depth20@100ms) stream URLs.
             // Binance USD-M Futures allows up to 200 streams per connection:
-            // tradeManager subscribes 1 stream/symbol (<=200), quoteManager subscribes 2 streams/symbol (<=100).
-            var tradeUrl = dataWsUrl.Replace("/private/", "/market/");
-            var quoteUrl = dataWsUrl.Replace("/private/", "/public/");
+            // tradeManager subscribes 2 streams/symbol (<=100), quoteManager subscribes 2 streams/symbol (<=100).
+            var tradeUrl = NormalizeFuturesMarketDataWsUrl(dataWsUrl, "market");
+            var quoteUrl = NormalizeFuturesMarketDataWsUrl(dataWsUrl, "public");
             var onDataMessage = onDataMessageFor(SecurityType.CryptoFuture);
 
             var tradeManager = new BrokerageMultiWebSocketSubscriptionManager(
                 tradeUrl,
-                Math.Min(maximumSymbolsPerConnection, 200),
+                Math.Min(maximumSymbolsPerConnection, 100),
                 maximumWebSocketConnections,
                 symbolWeights,
                 () => new BinanceWebSocketWrapper(null),
@@ -312,12 +312,12 @@ namespace QuantConnect.Brokerages.Binance
 
         private bool SubscribeTrade(IWebSocket ws, Symbol symbol)
         {
-            return Send(ws, symbol, (bs, requestId) => new TradeChannelSubscribeRequest(requestId, bs, TradeChannelName));
+            return Send(ws, symbol, (bs, requestId) => new FuturesTradeAndMarkPriceChannelSubscribeRequest(requestId, bs, TradeChannelName));
         }
 
         private bool UnsubscribeTrade(IWebSocket ws, Symbol symbol)
         {
-            return Send(ws, symbol, (bs, requestId) => new TradeChannelUnsubscribeRequest(requestId, bs, TradeChannelName));
+            return Send(ws, symbol, (bs, requestId) => new FuturesTradeAndMarkPriceChannelUnsubscribeRequest(requestId, bs, TradeChannelName));
         }
 
         private bool SubscribeQuote(IWebSocket ws, Symbol symbol)

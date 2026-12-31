@@ -366,6 +366,9 @@ namespace QuantConnect.Brokerages.Binance
                         case "depthUpdate":
                             HandleOrderbookUpdate(objData, streamName, securityType, isFuturesDepthUpdate: true);
                             break;
+                        case "markPriceUpdate":
+                            HandleMarkPriceUpdate(objData, securityType);
+                            break;
                     }
                 }
                 else if (objData["bids"] != null && objData["asks"] != null)
@@ -567,6 +570,81 @@ namespace QuantConnect.Brokerages.Binance
             return decimal.TryParse(token.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out value);
         }
 
+        private const long MaxValidUnixTimestampMs = 253402300799999L;
+
+        private void HandleMarkPriceUpdate(JObject objData, SecurityType securityType)
+        {
+            if (securityType != SecurityType.CryptoFuture || objData == null)
+            {
+                return;
+            }
+
+            var symbolToken = objData["s"];
+            var brokerageSymbol = symbolToken?.Type == JTokenType.String ? symbolToken.Value<string>() : null;
+            if (string.IsNullOrWhiteSpace(brokerageSymbol))
+            {
+                return;
+            }
+
+            if (!TryReadDecimal(objData["r"], out var fundingRate))
+            {
+                return;
+            }
+
+            if (!TryReadUnixMsUtc(objData["T"], out var nextFundingTime))
+            {
+                return;
+            }
+
+            var eventTime = TryReadUnixMsUtc(objData["E"], out var parsedEventTime)
+                ? parsedEventTime
+                : DateTime.UtcNow;
+
+            var symbol = TryGetLeanSymbol(brokerageSymbol, securityType);
+            if (symbol == null || symbol.SecurityType != SecurityType.CryptoFuture)
+            {
+                return;
+            }
+
+            var premiumIndex = 0m;
+            if (TryReadDecimal(objData["p"], out var markPrice) &&
+                TryReadDecimal(objData["i"], out var indexPrice) &&
+                markPrice > 0m &&
+                indexPrice > 0m)
+            {
+                try
+                {
+                    premiumIndex = (markPrice - indexPrice) / indexPrice;
+                }
+                catch (OverflowException)
+                {
+                    premiumIndex = 0m;
+                }
+            }
+
+            BrokerageDataService.Instance.EmitFundingRateUpdated(symbol, new BrokerageDataService.FundingRate
+            {
+                CurrentRate = fundingRate,
+                SettlementTime = nextFundingTime,
+                NextSettlementTime = nextFundingTime,
+                PremiumIndex = premiumIndex,
+                UpdatedAt = eventTime
+            });
+        }
+
+        private static bool TryReadUnixMsUtc(JToken token, out DateTime utcTime)
+        {
+            utcTime = default;
+            var ms = TryReadLong(token);
+            if (!ms.HasValue || ms.Value <= 0 || ms.Value > MaxValidUnixTimestampMs)
+            {
+                return false;
+            }
+
+            utcTime = Time.UnixMillisecondTimeStampToDateTime(ms.Value);
+            return true;
+        }
+
         private static long? TryReadLong(JToken token)
         {
             if (token == null || token.Type == JTokenType.Null)
@@ -576,7 +654,14 @@ namespace QuantConnect.Brokerages.Binance
 
             if (token.Type == JTokenType.Integer)
             {
-                return token.Value<long>();
+                try
+                {
+                    return token.Value<long>();
+                }
+                catch
+                {
+                    return null;
+                }
             }
 
             return long.TryParse(token.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)

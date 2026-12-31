@@ -1123,6 +1123,16 @@ namespace QuantConnect.Brokerages.Binance.Tests
                     new TradeAndQuoteChannelUnsubscribeRequest(6, "BNBUSDT", "aggTrade"),
                     @"{""method"":""UNSUBSCRIBE"",""params"":[""bnbusdt@aggTrade"",""bnbusdt@bookTicker"",""bnbusdt@depth20@100ms""],""id"":6}"
                 ).SetArgDisplayNames("TradeAndQuote.Unsubscribe");
+
+                yield return new TestCaseData(
+                    new FuturesTradeAndMarkPriceChannelSubscribeRequest(7, "BTCUSDT", "aggTrade"),
+                    @"{""method"":""SUBSCRIBE"",""params"":[""btcusdt@aggTrade"",""btcusdt@markPrice""],""id"":7}"
+                ).SetArgDisplayNames("FuturesTradeAndMarkPrice.Subscribe");
+
+                yield return new TestCaseData(
+                    new FuturesTradeAndMarkPriceChannelUnsubscribeRequest(8, "BTCUSDT", "aggTrade"),
+                    @"{""method"":""UNSUBSCRIBE"",""params"":[""btcusdt@aggTrade"",""btcusdt@markPrice""],""id"":8}"
+                ).SetArgDisplayNames("FuturesTradeAndMarkPrice.Unsubscribe");
             }
         }
 

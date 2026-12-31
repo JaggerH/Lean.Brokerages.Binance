@@ -1954,6 +1954,60 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// Normalizes a Binance USD-M Futures WebSocket URL to the required split stream category
+        /// (<c>market</c> for <c>aggTrade</c>/<c>markPrice</c>, <c>public</c> for <c>bookTicker</c>/<c>depth</c>).
+        /// Binance USD-M Futures silently drops <c>aggTrade</c> and <c>markPrice</c> on the legacy root
+        /// <c>/ws</c> endpoint, so <c>fstream.*</c> paths (<c>/ws</c>, <c>/stream</c>, <c>/private/ws</c>,
+        /// <c>/public/ws</c>, <c>/market/ws</c>) are rewritten to <c>/{streamCategory}/ws</c> (or <c>/stream</c>).
+        /// Non-<c>fstream.*</c> URLs without <c>/private/</c> are returned unchanged.
+        /// </summary>
+        internal static string NormalizeFuturesMarketDataWsUrl(string url, string streamCategory)
+        {
+            if (string.IsNullOrWhiteSpace(url) || string.IsNullOrWhiteSpace(streamCategory))
+            {
+                return url;
+            }
+
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            {
+                return url;
+            }
+
+            var category = streamCategory.Trim('/');
+            if (url.Contains("/private/", StringComparison.OrdinalIgnoreCase))
+            {
+                var idx = url.IndexOf("/private/", StringComparison.OrdinalIgnoreCase);
+                return $"{url.Substring(0, idx)}/{category}/{url.Substring(idx + "/private/".Length)}";
+            }
+
+            if (!uri.Host.StartsWith("fstream.", StringComparison.OrdinalIgnoreCase))
+            {
+                return url;
+            }
+
+            var path = uri.AbsolutePath.TrimEnd('/');
+            string suffix;
+            if (string.Equals(path, "/ws", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(path, "/market/ws", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(path, "/public/ws", StringComparison.OrdinalIgnoreCase))
+            {
+                suffix = "ws";
+            }
+            else if (string.Equals(path, "/stream", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(path, "/market/stream", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(path, "/public/stream", StringComparison.OrdinalIgnoreCase))
+            {
+                suffix = "stream";
+            }
+            else
+            {
+                return url;
+            }
+
+            return $"{uri.GetLeftPart(UriPartial.Authority)}/{category}/{suffix}{uri.Query}";
+        }
+
+        /// <summary>
         /// Creates the subscription manager used for market data WebSocket connections.
         /// Override in derived brokerages to supply a specialised manager. The hook receives
         /// every collaborator the manager may need so the base class can keep its members private.

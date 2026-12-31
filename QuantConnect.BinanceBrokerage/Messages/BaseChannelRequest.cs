@@ -114,4 +114,20 @@ namespace QuantConnect.Brokerages.Binance.Messages
             : base(id, [Stream(brokerageSymbol, tradeChannelName), Stream(brokerageSymbol, "bookTicker"), Stream(brokerageSymbol, "depth20@100ms")])
         { }
     }
+
+    /// <summary>Subscribes the futures aggTrade and markPrice (3s default) channels.</summary>
+    public sealed class FuturesTradeAndMarkPriceChannelSubscribeRequest : BaseSubscribeChannelRequest
+    {
+        public FuturesTradeAndMarkPriceChannelSubscribeRequest(long id, string brokerageSymbol, string tradeChannelName)
+            : base(id, [Stream(brokerageSymbol, tradeChannelName), Stream(brokerageSymbol, "markPrice")])
+        { }
+    }
+
+    /// <summary>Unsubscribes the futures aggTrade and markPrice channels.</summary>
+    public sealed class FuturesTradeAndMarkPriceChannelUnsubscribeRequest : BaseUnsubscribeChannelRequest
+    {
+        public FuturesTradeAndMarkPriceChannelUnsubscribeRequest(long id, string brokerageSymbol, string tradeChannelName)
+            : base(id, [Stream(brokerageSymbol, tradeChannelName), Stream(brokerageSymbol, "markPrice")])
+        { }
+    }
 }
